@@ -66,6 +66,19 @@ async fn setup() -> E2E {
         .await
         .expect("mock bastion start");
 
+    // Outbound SSH verifies host keys strictly. Pre-trust the mock bastion's
+    // key in a throwaway known_hosts file so the gateway accepts the connection.
+    let known_hosts_path = tempdir.path().join("known_hosts");
+    let bastion_key = russh::keys::ssh_key::PrivateKey::read_openssh_file(&key_path)
+        .expect("read mock bastion key");
+    xho::daemon::gateway::auth::trust_known_host(
+        "127.0.0.1",
+        bastion.addr.port(),
+        bastion_key.public_key(),
+        &known_hosts_path,
+    )
+    .expect("trust mock bastion host key");
+
     // Build a config with one Jumpserver gateway pointing at the mock.
     let mut config = AppConfig::default();
     config.ssh.server_config_path = server_toml.to_string_lossy().to_string();
@@ -78,7 +91,7 @@ async fn setup() -> E2E {
         port: bastion.addr.port(),
         user: "mockuser".to_string(),
         identity_file: key_path.to_string_lossy().to_string(),
-        known_hosts_path: String::new(),
+        known_hosts_path: known_hosts_path.to_string_lossy().to_string(),
         pubkey_accepted_algorithms: None,
         totp_secret_base32: String::new(),
         totp_digits: 6,
