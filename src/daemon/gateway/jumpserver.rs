@@ -27,7 +27,7 @@ use crate::daemon::connection_manager::{
 use crate::daemon::jumpserver_engine::{
     MFA_PROMPT_CONTAINS, PtyShell, SHELL_PROMPT_SUFFIXES, asset_search_found_nothing,
     contains_menu_prompt, contains_page_prompt, parse_asset_rows, parse_page_status,
-    request_default_pty, select_exact_asset_id, strip_ansi,
+    request_default_pty, select_asset_id, strip_ansi,
 };
 use crate::daemon::resolver::derive_target_ip;
 use crate::daemon::session::TargetSession;
@@ -551,7 +551,7 @@ impl JumpserverGateway {
             }
 
             if search_sent && !asset_id_sent {
-                if let Some(asset_id) = select_exact_asset_id(&text, &ip)? {
+                if let Some(asset_id) = select_asset_id(&text, target, &ip)? {
                     debug!(gateway = %self.gateway_name, target = %target, ip = %ip,
                         asset_id = %asset_id, "jumpserver asset table matched exact IP");
                     shell.write_line(&asset_id).await?;
@@ -775,7 +775,7 @@ mod tests {
 页码：1，每页行数：9，总页数：1，总数量：2\n\
 Opt>";
         assert_eq!(
-            select_exact_asset_id(text, "10.0.0.2").unwrap(),
+            crate::daemon::jumpserver_engine::select_exact_asset_id(text, "10.0.0.2").unwrap(),
             Some("2".to_string())
         );
         assert_eq!(

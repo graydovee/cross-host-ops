@@ -1086,6 +1086,7 @@ fn lookahead_sentinel(after: &[u8]) -> Lookahead {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JumpserverAssetRow {
     pub id: String,
+    pub hostname: String,
     pub ip: String,
 }
 
@@ -1105,10 +1106,12 @@ pub(crate) fn parse_asset_rows(text: &str) -> Vec<JumpserverAssetRow> {
                 return None;
             }
             let id = columns[0];
+            let hostname = columns[1];
             let ip = columns[2];
             if id.chars().all(|ch| ch.is_ascii_digit()) && looks_like_ipv4(ip) {
                 Some(JumpserverAssetRow {
                     id: id.to_string(),
+                    hostname: hostname.to_string(),
                     ip: ip.to_string(),
                 })
             } else {
@@ -1132,6 +1135,41 @@ pub(crate) fn select_exact_asset_id(text: &str, ip: &str) -> Result<Option<Strin
             count
         ),
     }
+}
+
+pub(crate) fn select_asset_id(text: &str, target: &str, ip: &str) -> Result<Option<String>> {
+    let rows = parse_asset_rows(text);
+    let exact_ip = rows.iter().filter(|row| row.ip == ip).collect::<Vec<_>>();
+    if exact_ip.len() == 1 {
+        return Ok(Some(exact_ip[0].id.clone()));
+    }
+
+    let normalized_target = normalize_asset_name(target);
+    let hostname_matches = rows
+        .iter()
+        .filter(|row| normalize_asset_name(&row.hostname).contains(&normalized_target))
+        .collect::<Vec<_>>();
+    if hostname_matches.len() == 1 {
+        return Ok(Some(hostname_matches[0].id.clone()));
+    }
+
+    match exact_ip.len() {
+        0 if hostname_matches.is_empty() => Ok(None),
+        0 => bail!(
+            "jumpserver asset search for {} returned {} hostname matches",
+            target,
+            hostname_matches.len()
+        ),
+        count => bail!(
+            "jumpserver asset search for {} returned {} exact matches",
+            ip,
+            count
+        ),
+    }
+}
+
+fn normalize_asset_name(value: &str) -> String {
+    value.to_ascii_lowercase().replace('.', "-")
 }
 
 fn looks_like_ipv4(value: &str) -> bool {
@@ -1223,6 +1261,32 @@ Opt>
             })
         );
         assert!(contains_page_prompt(text));
+    }
+
+    #[test]
+    fn selects_exact_ip_when_jumpserver_returns_prefix_candidates() {
+        let text = "\
+  1 | seattle-5-a-1-zen-seattle0t-107.151.166.2 | 107.151.166.2 | \n\
+  2 | seattle-5-a-1-zen-seattle0t-107.151.166.24 | 107.151.166.24 | \n\
+页码：1，每页行数：32，总页数：1，总数量：2\n\
+Opt>";
+        assert_eq!(
+            select_asset_id(text, "zen-seattle0t-107-151-166-2", "107.151.166.2").unwrap(),
+            Some("1".to_string())
+        );
+    }
+
+    #[test]
+    fn hostname_disambiguates_duplicate_exact_ips() {
+        let text = "\
+  1 | asset-a-10.0.0.1 | 10.0.0.1 | \n\
+  2 | asset-b-10.0.0.1 | 10.0.0.1 | \n\
+页码：1，每页行数：32，总页数：1，总数量：2\n\
+Opt>";
+        assert_eq!(
+            select_asset_id(text, "asset-b-10-0-0-1", "10.0.0.1").unwrap(),
+            Some("2".to_string())
+        );
     }
 
     #[test]

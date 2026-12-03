@@ -9,6 +9,7 @@
 
 ## latest
 
+- 2026-12-03 [bug] jumpserver 资产匹配在精确 IP 没有唯一结果时改为按主机名唯一匹配兜底，不再直接失败。
 - 2026-12-03 [bug] 修复正向 `xhod` 网关与 reverse proxy 之间 `list_servers` 无限递归回环导致 `xho ls` 超时的问题。
 - 2026-11-19 [refactor] CI 现在会发布短期 Linux release 二进制 artifact，服务器升级无需本机交叉编译。
 - 2026-11-18 [bug] 补齐 jumpserver 主机密钥路径、下载 symlink 防护、有界 session 事件队列、RPC 错误类型和本地输出完整排空。
