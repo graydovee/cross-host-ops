@@ -7,7 +7,7 @@
      条目按发布版本分组（## v0.x.y 对应 git tag），已发布小节冻结；下一版未定稿时写入 ## v0.5.7。
      完整规则见 AGENTS.md 与 CHANGELOG.md 头部注释。 -->
 
-## latest
+## v0.5.11
 
 - 2026-12-03 [bug] jumpserver 资产匹配在精确 IP 没有唯一结果时改为按主机名唯一匹配兜底，不再直接失败。
 - 2026-12-03 [bug] 修复正向 `xhod` 网关与 reverse proxy 之间 `list_servers` 无限递归回环导致 `xho ls` 超时的问题。

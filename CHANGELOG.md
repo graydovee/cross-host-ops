@@ -17,7 +17,7 @@
      Entries are grouped per released version (## v0.x.y matching a git tag); released sections are frozen.
      While the next tag is undecided, write new entries under ## v0.5.7 and rename it when the tag is cut. -->
 
-## latest
+## v0.5.11
 
 - 2026-12-03 [bug] jumpserver asset selection now falls back to a unique hostname match when the exact-IP lookup has no single result, instead of failing.
 - 2026-12-03 [bug] Fixed a `list_servers` recursion loop between forward `xhod` gateways and reverse proxies that caused `xho ls` timeouts.
