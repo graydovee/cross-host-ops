@@ -170,6 +170,7 @@ pub trait Gateway: Send + Sync {
         )))
     }
 
+    /// List servers reachable through this gateway with recursion options.
     async fn list_servers_with_options(
         &self,
         _options: ListServersOptions,
@@ -187,8 +188,13 @@ pub trait Gateway: Send + Sync {
     async fn prune_idle(&self) {}
 }
 
+/// Options controlling [`Gateway::list_servers_with_options`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ListServersOptions {
+    /// True when the incoming `ListServers` RPC already crossed another `xhod`
+    /// hop (`xho-no-recurse` metadata present). Forward `xhod` gateways must
+    /// short-circuit without calling out to prevent bidirectional loops with
+    /// reverse proxies.
     pub no_recurse: bool,
 }
 

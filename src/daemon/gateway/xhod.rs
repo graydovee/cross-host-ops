@@ -313,14 +313,14 @@ impl XhodGateway {
     async fn list_servers_with_client(
         &self,
         mut client: XhoRpcClient,
-        no_recurse: bool,
     ) -> Result<Vec<ServerListRow>, GatewayError> {
+        // Always mark outgoing cross-daemon list_servers RPCs with
+        // xho-no-recurse so downstream daemons suppress their own forward
+        // XhodGateways and cannot loop back into us via reverse proxies.
         let mut request = tonic::Request::new(rpc::ServerListRequest {});
-        if no_recurse {
-            request
-                .metadata_mut()
-                .insert("xho-no-recurse", "true".parse().unwrap());
-        }
+        request
+            .metadata_mut()
+            .insert("xho-no-recurse", "true".parse().unwrap());
 
         let response = client
             .list_servers(request)
@@ -404,7 +404,7 @@ impl Gateway for XhodGateway {
     }
 
     async fn list_servers(&self) -> Result<Vec<ServerListRow>, GatewayError> {
-        self.list_servers_with_options(super::ListServersOptions { no_recurse: true })
+        self.list_servers_with_options(super::ListServersOptions::default())
             .await
     }
 
@@ -412,13 +412,17 @@ impl Gateway for XhodGateway {
         &self,
         options: super::ListServersOptions,
     ) -> Result<Vec<ServerListRow>, GatewayError> {
+        // When the incoming ListServers call already crossed another xhod
+        // hop, do not forward to another xhod — otherwise a daemon paired with
+        // a reverse proxy bounces list_servers back and forth until timeout.
+        if options.no_recurse {
+            return Ok(Vec::new());
+        }
+
         let lease = self.ensure_client().await?;
         let client = (*lease.resource()).clone();
 
-        match self
-            .list_servers_with_client(client, options.no_recurse)
-            .await
-        {
+        match self.list_servers_with_client(client).await {
             Ok(rows) => Ok(rows),
             Err(e) if matches!(e.kind, ErrorKind::Transport) => {
                 debug!(gateway = %self.gateway_name,
@@ -427,10 +431,7 @@ impl Gateway for XhodGateway {
 
                 let new_lease = self.ensure_client().await?;
                 let new_client = (*new_lease.resource()).clone();
-                match self
-                    .list_servers_with_client(new_client, options.no_recurse)
-                    .await
-                {
+                match self.list_servers_with_client(new_client).await {
                     Ok(rows) => Ok(rows),
                     Err(e) => {
                         if matches!(e.kind, ErrorKind::Transport) {
@@ -452,5 +453,54 @@ impl Gateway for XhodGateway {
 
     async fn prune_idle(&self) {
         let _ = self.client.prune_idle(self.max_idle_time).await;
+    }
+}
+
+#[cfg(test)]
+impl XhodGateway {
+    /// Construct an `XhodGateway` pre-populated with an in-process gRPC client
+    /// so tests can exercise forwarding and loop-suppression without SSH.
+    pub(crate) async fn new_with_test_client(gateway_name: String, client: XhoRpcClient) -> Self {
+        let gateway = Self::new(
+            gateway_name,
+            "xho@127.0.0.1:0".to_string(),
+            String::new(),
+            String::new(),
+            Arc::new(|_| Box::pin(async { Err(anyhow!("unexpected auth prompt in test")) })),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        let _ = gateway
+            .client
+            .checkout_or_insert_with(|| async { Ok::<_, GatewayError>(client) })
+            .await;
+        gateway
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::gateway::ListServersOptions;
+
+    #[tokio::test]
+    async fn list_servers_no_recurse_short_circuits_without_connecting() {
+        let gateway = XhodGateway::new(
+            "remote-hub".to_string(),
+            "xho@192.0.2.1:12222".to_string(),
+            String::new(),
+            String::new(),
+            Arc::new(|_| Box::pin(async { panic!("should not prompt when no_recurse is set") })),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+
+        let rows = gateway
+            .list_servers_with_options(ListServersOptions { no_recurse: true })
+            .await
+            .expect("no_recurse list_servers should succeed with empty result");
+
+        assert!(rows.is_empty());
+        assert_eq!(gateway.client.current_generation().await, None);
     }
 }

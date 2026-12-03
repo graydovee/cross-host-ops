@@ -1100,7 +1100,8 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
         let path = PathBuf::from(&config.ssh.server_config_path);
 
         // When called from another xhod (forward gateway or reverse proxy),
-        // skip reverse proxy gateways to prevent recursive list_servers loops.
+        // propagate no_recurse so forward XhodGateways short-circuit instead of
+        // looping back through reverse proxy connections.
         let no_recurse = request.metadata().get("xho-no-recurse").is_some();
         let (tagged_entries, source_status) =
             rpc::process_list_servers(&self.state, no_recurse).await;
@@ -2843,5 +2844,279 @@ pub mod test_support {
             reverse_proxy_registry: Arc::new(reverse_proxy::ReverseProxyRegistry::new()),
         };
         proto_rpc::xho_rpc_server::XhoRpcServer::new(XhoRpcService { state })
+    }
+}
+
+#[cfg(test)]
+mod list_servers_loop_tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    use hyper_util::rt::TokioIo;
+    use tonic::transport::{Channel, Endpoint, Server, Uri};
+    use tower::service_fn;
+
+    use self::gateway::Gateway;
+    use self::gateway::direct::DirectGateway;
+    use self::gateway::localhost::{LocalhostGateway, SELF_GATEWAY_NAME};
+    use self::gateway::xhod::XhodGateway;
+    use self::reverse_proxy::{ReverseProxyGateway, ReverseProxyNodeInfo, ReverseProxyRegistry};
+    use crate::protocol::rpc::xho_rpc_client::XhoRpcClient;
+
+    async fn spawn_in_process_daemon(
+        state: DaemonState,
+    ) -> mpsc::Sender<Result<tokio::io::DuplexStream, std::io::Error>> {
+        let (tx, rx) = mpsc::channel(16);
+        let service = proto_rpc::xho_rpc_server::XhoRpcServer::new(XhoRpcService { state });
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(service)
+                .serve_with_incoming(ReceiverStream::new(rx))
+                .await;
+        });
+        tx
+    }
+
+    async fn connect_in_process_client(
+        server_tx: &mpsc::Sender<Result<tokio::io::DuplexStream, std::io::Error>>,
+    ) -> XhoRpcClient<Channel> {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        server_tx
+            .send(Ok(server_io))
+            .await
+            .expect("test gRPC server task exited");
+
+        let cell = Arc::new(tokio::sync::Mutex::new(Some(TokioIo::new(client_io))));
+        let channel = Endpoint::from_static("http://[::]:50051")
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let cell = cell.clone();
+                async move {
+                    cell.lock().await.take().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "test duplex stream already consumed",
+                        )
+                    })
+                }
+            }))
+            .await
+            .expect("failed to connect in-process gRPC client");
+        XhoRpcClient::new(channel)
+    }
+
+    fn make_daemon_state(
+        server_toml_path: &Path,
+        extra_gateways: Vec<(String, Arc<dyn Gateway>)>,
+        reverse_proxy_registry: Arc<ReverseProxyRegistry>,
+    ) -> DaemonState {
+        let mut config = AppConfig::default();
+        config.ssh.server_config_path = server_toml_path.display().to_string();
+        config.server.local.enable = false;
+        config.server.remote.enable = false;
+        config.review.exec.enable = false;
+
+        let config_arc = Arc::new(RwLock::new(config));
+        let auth_prompter: Arc<AuthPrompter> =
+            Arc::new(|_| Box::pin(async { Err(anyhow!("unexpected auth prompt")) }));
+
+        let mut gateways: Vec<(String, Arc<dyn Gateway>)> = vec![
+            (
+                "local".to_string(),
+                Arc::new(DirectGateway::new(
+                    "local".to_string(),
+                    config_arc.clone(),
+                    server_toml_path.display().to_string(),
+                    auth_prompter,
+                    4,
+                    Duration::from_secs(60),
+                )),
+            ),
+            (
+                SELF_GATEWAY_NAME.to_string(),
+                Arc::new(LocalhostGateway::new(None, None, None, None)),
+            ),
+        ];
+        gateways.extend(extra_gateways);
+
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        DaemonState {
+            config_path: server_toml_path.with_file_name("config.toml"),
+            config: config_arc,
+            gateways,
+            oversight: Oversight::disabled(),
+            shutdown_tx,
+            origin: DaemonOrigin::External,
+            cli_start_options: CliStartOptions::default(),
+            token_store: token_store::TokenStore::new(),
+            authorized_keys_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reverse_proxy_registry,
+        }
+    }
+
+    #[tokio::test]
+    async fn bidirectional_xhod_and_reverse_proxy_list_servers_does_not_loop() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let hub_servers = tmp.path().join("hub_server.toml");
+        let edge_servers = tmp.path().join("edge_server.toml");
+        std::fs::write(
+            &hub_servers,
+            "[defaults]\nidentity_file = \"/dev/null\"\n\n[servers.hub-srv]\nhost = \"10.0.0.1\"\nport = 22\nuser = \"root\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &edge_servers,
+            "[defaults]\nidentity_file = \"/dev/null\"\n\n[servers.edge-srv]\nhost = \"10.0.0.2\"\nport = 22\nuser = \"dev\"\n",
+        )
+        .unwrap();
+
+        // 1. Start the hub daemon (`ali-xhod`) with an empty reverse proxy registry.
+        let hub_rp_registry = Arc::new(ReverseProxyRegistry::new());
+        let hub_state = make_daemon_state(&hub_servers, Vec::new(), hub_rp_registry.clone());
+        let hub_tx = spawn_in_process_daemon(hub_state).await;
+
+        // 2. Start the edge daemon (`mbp1`) with a forward XhodGateway pointing to `ali-xhod`.
+        let edge_to_hub_client = connect_in_process_client(&hub_tx).await;
+        let xhod_gw = Arc::new(
+            XhodGateway::new_with_test_client("ali-xhod".to_string(), edge_to_hub_client).await,
+        );
+        let edge_state = make_daemon_state(
+            &edge_servers,
+            vec![("ali-xhod".to_string(), xhod_gw.clone())],
+            Arc::new(ReverseProxyRegistry::new()),
+        );
+        let edge_tx = spawn_in_process_daemon(edge_state).await;
+
+        // 3. Register `mbp1` as a reverse proxy node on `ali-xhod`, completing the bidirectional pair.
+        let hub_to_edge_client = connect_in_process_client(&edge_tx).await;
+        let rp_gw: Arc<dyn Gateway> = Arc::new(ReverseProxyGateway::new(
+            "mbp1".to_string(),
+            hub_to_edge_client,
+            hub_rp_registry.clone(),
+        ));
+        hub_rp_registry
+            .register(
+                "mbp1",
+                rp_gw,
+                ReverseProxyNodeInfo {
+                    name: "mbp1".to_string(),
+                    peer_addr: None,
+                    fingerprint: "SHA256:test".to_string(),
+                    connected_at: SystemTime::now(),
+                    hostname: "mbp1.local".to_string(),
+                    user: "dev".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut edge_cli = connect_in_process_client(&edge_tx).await;
+        let mut hub_cli = connect_in_process_client(&hub_tx).await;
+
+        // Case A: local `xho ls` on the edge node (`mbp1` -> `ali-xhod` -> `mbp1` stops).
+        let edge_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            edge_cli.list_servers(proto_rpc::ServerListRequest {}),
+        )
+        .await
+        .expect("edge list_servers must not time out in a recursion loop")
+        .expect("edge list_servers RPC failed")
+        .into_inner();
+        let edge_merged = edge_resp.merged.expect("merged list missing");
+        assert!(
+            edge_merged.source_status.iter().all(|s| s.status == "ok"),
+            "unexpected non-ok source_status on edge: {:?}",
+            edge_merged.source_status
+        );
+        let edge_pairs: Vec<(String, String)> = edge_merged
+            .rows
+            .iter()
+            .filter_map(|r| Some((r.source.clone(), r.server.as_ref()?.alias.clone())))
+            .collect();
+        assert!(
+            edge_pairs.contains(&("local".to_string(), "edge-srv".to_string())),
+            "missing local edge-srv: {:?}",
+            edge_pairs
+        );
+        assert!(
+            edge_pairs.contains(&("ali-xhod".to_string(), "hub-srv".to_string())),
+            "missing hub-srv via ali-xhod: {:?}",
+            edge_pairs
+        );
+        assert!(
+            edge_pairs.contains(&("ali-xhod".to_string(), "mbp1".to_string())),
+            "missing reverse proxy node mbp1 via ali-xhod: {:?}",
+            edge_pairs
+        );
+        assert!(
+            edge_pairs.contains(&("ali-xhod:mbp1".to_string(), "edge-srv".to_string())),
+            "missing edge-srv via ali-xhod:mbp1: {:?}",
+            edge_pairs
+        );
+
+        // Case B: local `xho ls` on the hub (`ali-xhod` -> `mbp1` stops, does not call back to `ali-xhod`).
+        let hub_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            hub_cli.list_servers(proto_rpc::ServerListRequest {}),
+        )
+        .await
+        .expect("hub list_servers must not time out in a recursion loop")
+        .expect("hub list_servers RPC failed")
+        .into_inner();
+        let hub_merged = hub_resp.merged.expect("merged list missing");
+        assert!(
+            hub_merged.source_status.iter().all(|s| s.status == "ok"),
+            "unexpected non-ok source_status on hub: {:?}",
+            hub_merged.source_status
+        );
+        let hub_pairs: Vec<(String, String)> = hub_merged
+            .rows
+            .iter()
+            .filter_map(|r| Some((r.source.clone(), r.server.as_ref()?.alias.clone())))
+            .collect();
+        assert!(
+            hub_pairs.contains(&("local".to_string(), "hub-srv".to_string())),
+            "missing hub-srv on hub: {:?}",
+            hub_pairs
+        );
+        assert!(
+            hub_pairs.contains(&("mbp1".to_string(), "edge-srv".to_string())),
+            "missing edge-srv via mbp1 on hub: {:?}",
+            hub_pairs
+        );
+        assert!(
+            !hub_pairs.iter().any(|(src, _)| src.contains("ali-xhod")),
+            "hub list_servers must not recurse back into ali-xhod: {:?}",
+            hub_pairs
+        );
+
+        // Case C: reverse proxy health check (`xho-no-recurse: true` sent to edge).
+        let mut hc_req = tonic::Request::new(proto_rpc::ServerListRequest {});
+        hc_req
+            .metadata_mut()
+            .insert("xho-no-recurse", "true".parse().unwrap());
+        let hc_resp = tokio::time::timeout(Duration::from_secs(2), edge_cli.list_servers(hc_req))
+            .await
+            .expect("health-check list_servers timed out")
+            .expect("health-check list_servers RPC failed")
+            .into_inner();
+        let hc_merged = hc_resp.merged.expect("merged list missing");
+        assert!(
+            hc_merged.source_status.iter().all(|s| s.status == "ok"),
+            "unexpected non-ok source_status on health check: {:?}",
+            hc_merged.source_status
+        );
+        assert!(
+            !hc_merged
+                .rows
+                .iter()
+                .any(|r| r.source.starts_with("ali-xhod")),
+            "no-recurse request must skip forward XhodGateway: {:?}",
+            hc_merged.rows
+        );
+
+        // Verify no leaked active leases remain on the XhodGateway singleton.
+        let pool = xhod_gw.pool_status().await;
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].active, 0);
     }
 }

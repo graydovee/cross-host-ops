@@ -425,25 +425,26 @@ impl Gateway for ReverseProxyGateway {
     }
 
     async fn list_servers(&self) -> Result<Vec<ServerListRow>, GatewayError> {
-        self.list_servers_with_options(super::gateway::ListServersOptions { no_recurse: true })
+        self.list_servers_with_options(super::gateway::ListServersOptions::default())
             .await
     }
 
     async fn list_servers_with_options(
         &self,
-        options: super::gateway::ListServersOptions,
+        _options: super::gateway::ListServersOptions,
     ) -> Result<Vec<ServerListRow>, GatewayError> {
         let mut client = {
             let guard = self.client.lock().await;
             (*guard).clone()
         };
 
+        // Always mark outgoing list_servers RPCs with xho-no-recurse so the
+        // reverse-proxied peer skips its forward XhodGateways and cannot
+        // loop back into this daemon.
         let mut request = tonic::Request::new(rpc::ServerListRequest {});
-        if options.no_recurse {
-            request
-                .metadata_mut()
-                .insert("xho-no-recurse", "true".parse().unwrap());
-        }
+        request
+            .metadata_mut()
+            .insert("xho-no-recurse", "true".parse().unwrap());
 
         let response = client
             .list_servers(request)
