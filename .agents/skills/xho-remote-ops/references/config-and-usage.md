@@ -62,6 +62,8 @@ authorized_keys_path = "~/.xho/proxy_authorized_keys"
 [ssh]
 ssh_config_path = "~/.ssh/config"
 server_config_path = "~/.xho/server.toml"
+host_key_policy = "ask"        # "ask" | "accept-new" | "strict"
+known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
 tty = true
 stdin = false
@@ -305,7 +307,7 @@ xho exec --no-tty <target> -- echo ok  # Minimal connectivity test
 | "text file busy" | Daemon running during binary update | `xho daemon stop` first |
 | "target not found" | Server not in any source | Add to server.toml or check fallback |
 | "auth failure" | Wrong key or missing authorized_keys entry | Run `xho host login --token <T>` or add key manually |
-| "host key rejected" | Missing or mismatched known_hosts | `xho host add` or update known_hosts |
+| "host key" refusal (exit 126) | Key unknown under the policy, or it changed | `xho host trust <target>` (`--replace` after a verified change); adjust `[ssh] host_key_policy` if desired |
 | "transport error" | SSH connection dropped | Auto-retries; check network |
 | "token rejected" | Token expired, already consumed, or unknown | Run `xho token gen` for a fresh token |
 | Upload fails fast with "receiver exited early" / "stalled" (jumpserver path) | Remote side couldn't create/write its temp file, e.g. unwritable destination | Fix permissions; re-run with `--resume` to continue from the partial |

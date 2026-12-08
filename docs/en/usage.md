@@ -217,6 +217,37 @@ xho host list
 
 # Remove
 xho host remove prod
+
+# Trust a target's SSH host key (alias, gateway name, gateway:alias, or user@host[:port])
+xho host trust nas2
+xho host trust ali-xhod:nas2
+xho host trust prod
+
+# Pin the fingerprint, or re-trust after a key change
+xho host trust nas2 --fingerprint SHA256:abcdef...
+xho host trust nas2 --replace
+```
+
+### SSH Host-Key Trust
+
+Outbound SSH verifies server host keys against `~/.xho/known_hosts` under
+`[ssh] host_key_policy`:
+
+| Policy | Unknown key behavior |
+|--------|----------------------|
+| `ask` (default) | The interactive command confirms the offered fingerprint with you, then records it |
+| `accept-new` | Recorded and accepted at handshake (OpenSSH `accept-new`) |
+| `strict` | Refused until `xho host trust` records it |
+
+Changed keys are always refused; re-trust deliberately with
+`xho host trust <target> --replace`. Host-key refusals exit `126` and name the
+exact `xho host trust` command to run. The transparent SSH proxy
+(`ssh node@xhod -p 2222`) never prompts interactively — pre-trust the target
+with `xho host trust` first.
+
+```bash
+# Show and record a key ahead of time (also works through gateways)
+xho host trust ali-xhod:nas2
 ```
 
 ### Token Management
@@ -312,6 +343,9 @@ authorized_keys_path = "~/.xho/authorized_keys"
 
 [ssh]
 server_config_path = "~/.xho/server.toml"
+# Host-key policy for outbound SSH: "ask" (default) | "accept-new" | "strict"
+host_key_policy = "ask"
+known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
 pty = true
 connect_timeout = "10s"

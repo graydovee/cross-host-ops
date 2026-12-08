@@ -178,6 +178,23 @@ pub trait Gateway: Send + Sync {
         self.list_servers().await
     }
 
+    /// Inspect or record the host key for `target`, resolved exactly like an
+    /// exec target. Forwarding gateways (xhod, reverse proxy) relay the request
+    /// to the remote daemon so the trust is written where the outbound SSH
+    /// connection is actually opened. Requires no capability flag — every
+    /// gateway that owns an outbound endpoint implements it.
+    async fn trust_host_key(
+        &self,
+        target: &str,
+        request: crate::protocol::TrustHostKeyParams,
+    ) -> Result<crate::protocol::TrustOutcome, GatewayError> {
+        let _ = (target, request);
+        Err(GatewayError::unsupported(anyhow!(
+            "gateway '{}' does not support host-key trust",
+            self.name()
+        )))
+    }
+
     /// Snapshot of this gateway's connection pool, for `xho status`.
     /// Default: no pools.
     async fn pool_status(&self) -> Vec<ConnectionStatusSnapshot> {
@@ -256,6 +273,9 @@ pub enum ErrorKind {
     Execution,
     /// Gateway does not support the requested operation.
     Unsupported,
+    /// Outbound SSH host key was refused (unknown, changed, or
+    /// unverifiable known_hosts).
+    HostKey,
 }
 
 impl fmt::Display for GatewayError {
@@ -271,6 +291,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::Transport => write!(f, "transport"),
             ErrorKind::Execution => write!(f, "execution"),
             ErrorKind::Unsupported => write!(f, "unsupported"),
+            ErrorKind::HostKey => write!(f, "host key"),
         }
     }
 }
@@ -310,6 +331,14 @@ impl GatewayError {
     pub fn unsupported(source: impl Into<anyhow::Error>) -> Self {
         Self {
             kind: ErrorKind::Unsupported,
+            source: source.into(),
+        }
+    }
+
+    /// Create a HostKey error from any error source.
+    pub fn host_key(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            kind: ErrorKind::HostKey,
             source: source.into(),
         }
     }
@@ -402,31 +431,35 @@ pub fn build_gateways(
 ) -> Vec<(String, Arc<dyn Gateway>)> {
     let mut gateways: Vec<(String, Arc<dyn Gateway>)> = Vec::new();
 
-    let (max_connections_per_address, max_idle_time, keepalive_interval) = match config.try_read() {
-        Ok(cfg) => (
-            cfg.ssh.max_connections_per_ip,
-            cfg.ssh.max_idle_time,
-            cfg.ssh.keepalive_interval,
-        ),
-        Err(_) => {
-            let defaults = crate::config::SshConfig::default();
-            (
-                defaults.max_connections_per_ip,
-                defaults.max_idle_time,
-                defaults.keepalive_interval,
-            )
-        }
-    };
+    let (max_connections_per_address, max_idle_time, keepalive_interval, ssh_known_hosts_path) =
+        match config.try_read() {
+            Ok(cfg) => (
+                cfg.ssh.max_connections_per_ip,
+                cfg.ssh.max_idle_time,
+                cfg.ssh.keepalive_interval,
+                cfg.ssh.known_hosts_path.clone(),
+            ),
+            Err(_) => {
+                let defaults = crate::config::SshConfig::default();
+                (
+                    defaults.max_connections_per_ip,
+                    defaults.max_idle_time,
+                    defaults.keepalive_interval,
+                    defaults.known_hosts_path,
+                )
+            }
+        };
 
     gateways.push((
         "local".to_string(),
-        Arc::new(DirectGateway::new(
+        Arc::new(DirectGateway::new_with_known_hosts(
             "local".to_string(),
             config.clone(),
             server_config_path.to_string(),
             auth_prompter.clone(),
             max_connections_per_address,
             max_idle_time,
+            ssh_known_hosts_path,
         )),
     ));
 
@@ -440,6 +473,7 @@ pub fn build_gateways(
                 auth_prompter.clone(),
                 max_idle_time,
                 keepalive_interval,
+                config.clone(),
             )),
             GatewayConfig::Jumpserver(c) => Arc::new(JumpserverGateway::new(
                 c.name.clone(),

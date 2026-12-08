@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use russh::keys::ssh_key::HashAlg;
 
 use crate::config::{
@@ -8,12 +8,14 @@ use crate::config::{
 };
 use crate::daemon::gateway::GatewayKind;
 use crate::daemon::gateway::auth::{
-    KnownHostState, fetch_remote_host_key, inspect_known_host,
-    normalize_paths as normalize_remote_paths, parse_remote_target, trust_known_host,
+    KnownHostState, fetch_host_key, inspect_known_host, normalize_paths as normalize_remote_paths,
+    parse_remote_target, trust_known_host,
 };
+use crate::protocol::{self, rpc};
 
 use super::args::HostCommand;
 use super::bootstrap::bootstrap_authorize;
+use super::client::{ClientAccess, connect_data_client};
 use super::prompt::{prompt_for_auth_input, prompt_for_confirmation};
 use crate::types::{AddressDefaults, RemoteAddress};
 
@@ -42,6 +44,116 @@ pub(crate) async fn run_host_command(command: HostCommand) -> Result<i32> {
         HostCommand::Login { name, token } => remote_login(name, token).await,
         HostCommand::Remove { name } => remote_remove(name).await,
         HostCommand::List => remote_list(),
+        HostCommand::Trust {
+            target,
+            fingerprint,
+            replace,
+        } => remote_trust(target, fingerprint, replace).await,
+    }
+}
+
+/// `xho host trust <TARGET>` — inspect a target's host-key trust state and,
+/// after confirmation, record (or with `--replace`, replace) it in the
+/// daemon's known_hosts file. The target resolves like `xho exec`.
+async fn remote_trust(target: String, fingerprint: Option<String>, replace: bool) -> Result<i32> {
+    let mut client = connect_data_client(ClientAccess::AutoStart).await?;
+
+    let query = client
+        .trust_host_key(rpc::TrustHostKeyRequest {
+            target: target.clone(),
+            fingerprint: fingerprint.clone().unwrap_or_default(),
+            accept_new: false,
+            replace: false,
+        })
+        .await
+        .map_err(|status| anyhow!(status.message().to_string()))?;
+    let outcome = protocol::trust_outcome_from_rpc(query.into_inner());
+
+    match outcome.state {
+        protocol::TrustState::Known => {
+            println!(
+                "trusted: {}:{} ({} {}) in {}",
+                outcome.host,
+                outcome.port,
+                outcome.algorithm,
+                outcome.fingerprint,
+                outcome.known_hosts_path
+            );
+            Ok(0)
+        }
+        protocol::TrustState::Unknown => {
+            eprintln!(
+                "The authenticity of host '{}:{}' can't be established.",
+                outcome.host, outcome.port
+            );
+            eprintln!(
+                "{} key fingerprint is {}.",
+                outcome.algorithm, outcome.fingerprint
+            );
+            if !prompt_for_confirmation("trust this host key", false)? {
+                eprintln!("host key not trusted");
+                return Ok(1);
+            }
+            let recorded = client
+                .trust_host_key(rpc::TrustHostKeyRequest {
+                    target: target.clone(),
+                    fingerprint: outcome.fingerprint.clone(),
+                    accept_new: true,
+                    replace: false,
+                })
+                .await
+                .map_err(|status| anyhow!(status.message().to_string()))?;
+            let recorded = protocol::trust_outcome_from_rpc(recorded.into_inner());
+            println!(
+                "host key added: {}:{} ({} {}) in {}",
+                recorded.host,
+                recorded.port,
+                recorded.algorithm,
+                recorded.fingerprint,
+                recorded.known_hosts_path
+            );
+            Ok(0)
+        }
+        protocol::TrustState::Changed => {
+            eprintln!(
+                "host key for {}:{} changed: recorded {}, offered {} {}",
+                outcome.host,
+                outcome.port,
+                outcome.known_fingerprint,
+                outcome.algorithm,
+                outcome.fingerprint
+            );
+            if !replace {
+                eprintln!("re-trust with: xho host trust {target} --replace");
+                return Ok(1);
+            }
+            if !prompt_for_confirmation("replace the recorded host key", false)? {
+                eprintln!("host key not replaced");
+                return Ok(1);
+            }
+            let recorded = client
+                .trust_host_key(rpc::TrustHostKeyRequest {
+                    target: target.clone(),
+                    fingerprint: outcome.fingerprint.clone(),
+                    accept_new: false,
+                    replace: true,
+                })
+                .await
+                .map_err(|status| anyhow!(status.message().to_string()))?;
+            let recorded = protocol::trust_outcome_from_rpc(recorded.into_inner());
+            println!(
+                "host key replaced: {}:{} ({} {}) in {}",
+                recorded.host,
+                recorded.port,
+                recorded.algorithm,
+                recorded.fingerprint,
+                recorded.known_hosts_path
+            );
+            Ok(0)
+        }
+        state @ (protocol::TrustState::Added | protocol::TrustState::Replaced) => {
+            anyhow::bail!("unexpected trust state {state:?} for a query-only request")
+        }
     }
 }
 
@@ -121,13 +233,13 @@ async fn remote_connect(
     )?;
 
     let target = parse_remote_target(&remote_addr.format())?;
-    let public_key = fetch_remote_host_key(&target, &identity_file).await?;
+    let public_key = fetch_host_key(&target.host, target.port).await?;
     let state = inspect_known_host(
         &target.host,
         target.port,
         &public_key,
         &std::path::PathBuf::from(&known_hosts_path),
-    );
+    )?;
     if let Some(expected) = expected_fingerprint.as_deref() {
         let actual = public_key.fingerprint(HashAlg::Sha256).to_string();
         if expected != actual {
@@ -165,12 +277,15 @@ async fn remote_connect(
         KnownHostState::Changed {
             algorithm,
             fingerprint: actual_fingerprint,
+            known_fingerprint,
         } => {
             bail!(
-                "host key for {} changed; refusing to connect ({} {})",
+                "host key for {} changed: recorded {}, offered {} {}; re-trust with xho host trust {} --replace",
                 target.address(),
+                known_fingerprint,
                 algorithm,
-                actual_fingerprint
+                actual_fingerprint,
+                name,
             );
         }
     }
@@ -180,7 +295,13 @@ async fn remote_connect(
     // leaves the local config untouched (no half-configured entry).
     let token = resolve_token(token_arg, "token for remote xhod (empty to skip bootstrap)")?;
     if let Some(token) = token {
-        bootstrap_authorize(&remote_addr.format(), &token, Path::new(&identity_file)).await?;
+        bootstrap_authorize(
+            &remote_addr.format(),
+            &token,
+            Path::new(&identity_file),
+            Path::new(&known_hosts_path),
+        )
+        .await?;
     } else {
         eprintln!(
             "warning: no token provided; skipping authorized_keys bootstrap. \
@@ -244,12 +365,23 @@ async fn remote_login(name: String, token_arg: Option<String>) -> Result<i32> {
     };
     let address = c.address.clone();
     let identity_file = c.identity_file.clone();
+    let known_hosts_path = if c.known_hosts_path.is_empty() {
+        crate::config::default_known_hosts_path()
+    } else {
+        std::path::PathBuf::from(&c.known_hosts_path)
+    };
     let token = resolve_token(token_arg, "token for remote xhod")?;
     let Some(token) = token else {
         eprintln!("error: a token is required for `host login` (empty input aborted)");
         return Ok(1);
     };
-    bootstrap_authorize(&address, &token, Path::new(&identity_file)).await?;
+    bootstrap_authorize(
+        &address,
+        &token,
+        Path::new(&identity_file),
+        &known_hosts_path,
+    )
+    .await?;
     Ok(0)
 }
 

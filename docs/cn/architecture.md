@@ -293,7 +293,7 @@ pub struct AuthPrompt {
 
 **认证数据流**：Gateway 需要输入 → `(auth_prompter)(prompt)` → daemon 经 gRPC 把 `AuthPrompt` 转发给 CLI → CLI 显示提示并读取输入 → 经 gRPC 回传 daemon → 交给 Gateway 完成认证。
 
-`auth.rs` 还提供共享辅助：`parse_remote_target()`（解析 `[user@]host[:port]`）、known_hosts 校验、远程主机 key 获取（trust-on-first-use）。
+`auth.rs` 还提供共享辅助：`parse_remote_target()`（解析 `[user@]host[:port]`）、按 `[ssh] host_key_policy` 的主机 key 校验（默认 `ask`：交互确认指纹后记录，`accept-new` 握手时记录，`strict` 拒绝）、以及供 `xho host trust` 使用的主机 key 获取与记录。
 
 ## 后端无关工具
 

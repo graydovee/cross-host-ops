@@ -20,6 +20,7 @@ pub fn print_version_json() {
             "host.add",
             "host.remove",
             "host.list",
+            "host.trust",
             "daemon.start",
             "daemon.stop",
             "daemon.restart"

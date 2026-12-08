@@ -82,6 +82,12 @@ rsync -e "ssh -p 2222" ./dist/ web1@bastion.example.com:/var/www/html/
 ssh _self@bastion.example.com -p 2222
 ```
 
+**Host-key trust.** The daemon verifies every outbound SSH server key. Under
+the default `ask` policy interactive commands confirm an unknown fingerprint
+once and record it; the transparent proxy never prompts, so pre-trust a target
+with `xho host trust <target>` (add `--replace` only after verifying a key
+change). Refusals exit `126` and name the exact trust command.
+
 **Enable it** (on by default):
 
 ```toml

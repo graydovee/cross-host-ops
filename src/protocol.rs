@@ -53,6 +53,99 @@ pub struct AuthPromptMessage {
     pub message: String,
 }
 
+// ---------------------------------------------------------------------------
+// Host-key trust
+// ---------------------------------------------------------------------------
+
+/// Result of a host-key trust decision (see `xho host trust` and the
+/// `TrustHostKey` RPC).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustState {
+    /// The recorded key matches; nothing was written.
+    Known,
+    /// No recorded key and nothing was written (query without accept).
+    Unknown,
+    /// The key was recorded (first trust).
+    Added,
+    /// A changed key was replaced (replace requested).
+    Replaced,
+    /// The recorded key differs and nothing was written (no replace requested).
+    Changed,
+}
+
+impl TrustState {
+    pub fn from_rpc(state: rpc::TrustState) -> Self {
+        match state {
+            rpc::TrustState::Known => Self::Known,
+            rpc::TrustState::Unknown => Self::Unknown,
+            rpc::TrustState::Added => Self::Added,
+            rpc::TrustState::Replaced => Self::Replaced,
+            rpc::TrustState::Changed => Self::Changed,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn to_rpc(self) -> rpc::TrustState {
+        match self {
+            Self::Known => rpc::TrustState::Known,
+            Self::Unknown => rpc::TrustState::Unknown,
+            Self::Added => rpc::TrustState::Added,
+            Self::Replaced => rpc::TrustState::Replaced,
+            Self::Changed => rpc::TrustState::Changed,
+        }
+    }
+}
+
+/// Parameters of a host-key trust operation against one target.
+#[derive(Clone, Debug, Default)]
+pub struct TrustHostKeyParams {
+    /// Only record the offered key when its SHA-256 fingerprint equals this
+    /// value (`SHA256:base64`).
+    pub fingerprint: Option<String>,
+    /// Record the key when the endpoint is currently unknown.
+    pub accept_new: bool,
+    /// Replace the recorded key when it changed.
+    pub replace: bool,
+}
+
+/// Where and how a host-key trust decision was applied.
+#[derive(Clone, Debug)]
+pub struct TrustOutcome {
+    pub state: TrustState,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub known_fingerprint: String,
+    pub known_hosts_path: String,
+}
+
+pub fn trust_outcome_to_rpc(outcome: TrustOutcome) -> rpc::TrustHostKeyResponse {
+    rpc::TrustHostKeyResponse {
+        state: outcome.state.to_rpc() as i32,
+        host: outcome.host,
+        port: outcome.port as u32,
+        algorithm: outcome.algorithm,
+        fingerprint: outcome.fingerprint,
+        known_fingerprint: outcome.known_fingerprint,
+        known_hosts_path: outcome.known_hosts_path,
+    }
+}
+
+pub fn trust_outcome_from_rpc(response: rpc::TrustHostKeyResponse) -> TrustOutcome {
+    TrustOutcome {
+        state: TrustState::from_rpc(
+            rpc::TrustState::try_from(response.state).unwrap_or(rpc::TrustState::Unspecified),
+        ),
+        host: response.host,
+        port: response.port as u16,
+        algorithm: response.algorithm,
+        fingerprint: response.fingerprint,
+        known_fingerprint: response.known_fingerprint,
+        known_hosts_path: response.known_hosts_path,
+    }
+}
+
 pub fn copy_spec_to_rpc(
     target: String,
     spec: &CopySpec,
@@ -368,7 +461,9 @@ pub fn error_response_value(message: String) -> rpc::ErrorResponse {
 
 pub fn error_kind_from_message(message: &str) -> rpc::ErrorKind {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("[resolution]") || lower.contains("not found") {
+    if lower.contains("[host key]") {
+        rpc::ErrorKind::Authorization
+    } else if lower.contains("[resolution]") || lower.contains("not found") {
         rpc::ErrorKind::Resolution
     } else if lower.contains("[transport]") || lower.contains("connection") {
         rpc::ErrorKind::Transport
@@ -673,5 +768,58 @@ pub fn merged_server_list_from_rpc(rpc_list: rpc::MergedServerList) -> MergedSer
             .into_iter()
             .map(source_status_from_rpc)
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod host_key_classification_tests {
+    use super::*;
+
+    #[test]
+    fn host_key_messages_classify_as_authorization() {
+        let message =
+            "[host key] host key for nas2:22 is not trusted (offered ssh-ed25519 SHA256:abc)";
+        assert_eq!(
+            error_kind_from_message(message),
+            rpc::ErrorKind::Authorization
+        );
+    }
+
+    #[test]
+    fn host_key_messages_take_priority_over_other_phrasings() {
+        // A changed-key message mentions the recorded and offered keys; the
+        // [host key] prefix must win over any keyword heuristics below it.
+        let message =
+            "[host key] host key for h:22 changed: recorded SHA256:a, offered ssh-ed25519 SHA256:b";
+        assert_eq!(
+            error_kind_from_message(message),
+            rpc::ErrorKind::Authorization
+        );
+    }
+
+    #[test]
+    fn trust_state_round_trips_through_rpc() {
+        for state in [
+            TrustState::Known,
+            TrustState::Unknown,
+            TrustState::Added,
+            TrustState::Replaced,
+            TrustState::Changed,
+        ] {
+            let outcome = TrustOutcome {
+                state,
+                host: "h".to_string(),
+                port: 2222,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint: "SHA256:f".to_string(),
+                known_fingerprint: "SHA256:k".to_string(),
+                known_hosts_path: "/tmp/kh".to_string(),
+            };
+            let round_tripped = trust_outcome_from_rpc(trust_outcome_to_rpc(outcome.clone()));
+            assert_eq!(round_tripped.state, state);
+            assert_eq!(round_tripped.host, "h");
+            assert_eq!(round_tripped.port, 2222);
+            assert_eq!(round_tripped.fingerprint, "SHA256:f");
+        }
     }
 }

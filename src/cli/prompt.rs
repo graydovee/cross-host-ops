@@ -35,6 +35,84 @@ pub(crate) fn prompt_for_auth_input(message: &str, secret: bool) -> Result<Strin
     }
 }
 
+/// Confirm an SSH host-key fingerprint on the controlling terminal.
+///
+/// Reads from `/dev/tty` (Unix) or the console (Windows) so a piped stdin is
+/// never consumed by the prompt. `raw` reads byte-by-byte with manual echo for
+/// a terminal whose line discipline is switched off (interactive mode).
+/// Returns `false` when no controlling terminal is available.
+pub(crate) fn confirm_host_key(message: &str, raw: bool) -> Result<bool> {
+    let mut tty = open_controlling_terminal()?;
+    let question = format!("{message}\r\nTrust this host key? [y/N] ");
+    if raw {
+        use std::io::{BufReader, Read, Write};
+        write!(tty, "{question}")?;
+        tty.flush()?;
+        let mut tty_reader = BufReader::new(tty.try_clone()?);
+        let mut line = String::new();
+        let mut buf = [0u8; 1];
+        loop {
+            let read = tty_reader.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            match buf[0] {
+                b'\n' | b'\r' => {
+                    write!(tty, "\r\n")?;
+                    break;
+                }
+                3 => {
+                    // Ctrl+C: refuse, mirroring an empty answer.
+                    write!(tty, "^C\r\n")?;
+                    break;
+                }
+                127 | 8 => {
+                    if line.pop().is_some() {
+                        write!(tty, "\x08 \x08")?;
+                    }
+                }
+                byte if byte.is_ascii_graphic() || byte == b' ' => {
+                    line.push(byte as char);
+                    write!(tty, "{}", byte as char)?;
+                }
+                _ => {}
+            }
+        }
+        tty.flush()?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
+    } else {
+        use std::io::BufRead;
+        write!(tty, "{question}")?;
+        tty.flush()?;
+        let mut line = String::new();
+        std::io::BufReader::new(tty).read_line(&mut line)?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
+    }
+}
+
+#[cfg(unix)]
+fn open_controlling_terminal() -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|e| anyhow!("no controlling terminal: {e}"))
+}
+
+#[cfg(windows)]
+fn open_controlling_terminal() -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .map_err(|e| anyhow!("no console available: {e}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_controlling_terminal() -> Result<std::fs::File> {
+    anyhow::bail!("no controlling terminal")
+}
+
 #[cfg(unix)]
 fn read_secret_line() -> Result<String> {
     let stdin = io::stdin();

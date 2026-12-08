@@ -188,6 +188,14 @@ async fn prepare_session(
         .find_gateway_any(&route.gateway_name)
         .await
         .map(|g| g.kind());
+
+    // Host-key trust ([ssh] host_key_policy = "ask"): proxy sessions have no
+    // interactive channel — unknown keys are refused with the
+    // `xho host trust` hint.
+    super::host_key::ensure_route_trusted(state, &route, user, super::host_key::TrustPrompt::None)
+        .await
+        .context("failed to verify host key")?;
+
     let sess = session::open_target_session(state, &route)
         .await
         .context("failed to open session")?;
@@ -273,7 +281,19 @@ async fn run_bridge(
         Err(SetupError::Disconnected) => return,
         Err(error) => {
             let (code, reason) = match error {
-                SetupError::Failed(e) => (255, format!("{e:#}")),
+                SetupError::Failed(e) => {
+                    let reason = format!("{e:#}");
+                    // Host-key refusals surface as 126 (cannot execute),
+                    // matching the CLI's exit-code taxonomy.
+                    (
+                        if reason.contains("[host key]") {
+                            126
+                        } else {
+                            255
+                        },
+                        reason,
+                    )
+                }
                 SetupError::Timeout => (124, format!("session setup timed out after {timeout:?}")),
                 SetupError::Cancelled => (130, "session setup cancelled".to_string()),
                 SetupError::Disconnected => unreachable!(),
@@ -410,6 +430,13 @@ async fn run_bridge(
                     break;
                 }
                 SessionEvent::Eof => break,
+                SessionEvent::HostKeyRejected { message } => {
+                    channel
+                        .extended_data(1, Cursor::new(format!("{message}\r\n")))
+                        .await?;
+                    channel.exit_status(126).await?;
+                    break;
+                }
             }
         }
         Ok::<_, anyhow::Error>(())

@@ -36,7 +36,8 @@ use crate::daemon::session::shell_copy;
 use crate::daemon::shell::{build_remote_command, resolve_shell};
 
 use super::auth::{
-    AuthPrompt, AuthPrompter, ClientHandler, authenticate_with_key, connect_handle_with_known_hosts,
+    AuthPrompt, AuthPrompter, ClientHandler, EndpointTrustRequest, HostKeyRejection,
+    authenticate_with_key, connect_handle_with_known_hosts, trust_endpoint,
 };
 use super::{
     Capabilities, ErrorKind, Gateway, GatewayError, GatewayKind, is_resolution_error,
@@ -235,11 +236,17 @@ impl JumpserverGateway {
                         .await
                         .map(AsyncMutex::new)
                         .map_err(|e| {
-                            GatewayError::transport(anyhow!(
-                                "failed to establish jumpserver transport for '{}': {}",
-                                self.gateway_name,
-                                e
-                            ))
+                            if let Some(rejection) = e.downcast_ref::<HostKeyRejection>() {
+                                GatewayError::host_key(anyhow!(rejection.user_message(Some(
+                                    &format!("xho host trust {}", self.gateway_name)
+                                ))))
+                            } else {
+                                GatewayError::transport(anyhow!(
+                                    "failed to establish jumpserver transport for '{}': {}",
+                                    self.gateway_name,
+                                    e
+                                ))
+                            }
                         })
                 }),
             )
@@ -693,6 +700,42 @@ impl Gateway for JumpserverGateway {
     async fn prune_idle(&self) {
         let _ = self.transport.prune_idle(self.max_idle_time).await;
         self.session_cache.lock().prune(self.session_idle_timeout);
+    }
+
+    async fn trust_host_key(
+        &self,
+        _target: &str,
+        request: crate::protocol::TrustHostKeyParams,
+    ) -> Result<crate::protocol::TrustOutcome, GatewayError> {
+        let known_hosts = if self.fields.known_hosts_path.is_empty() {
+            crate::config::default_known_hosts_path()
+        } else {
+            std::path::PathBuf::from(&self.fields.known_hosts_path)
+        };
+        let connect_timeout = self.config.read().await.ssh.connect_timeout;
+        let outcome = trust_endpoint(
+            &self.fields.host,
+            self.fields.port,
+            &known_hosts,
+            connect_timeout,
+            EndpointTrustRequest {
+                fingerprint: request.fingerprint,
+                accept_new: request.accept_new,
+                replace: request.replace,
+            },
+        )
+        .await
+        .map_err(GatewayError::transport)?;
+        let (state, algorithm, fingerprint, known_fingerprint) = outcome.into_parts();
+        Ok(crate::protocol::TrustOutcome {
+            state,
+            host: self.fields.host.clone(),
+            port: self.fields.port,
+            algorithm,
+            fingerprint,
+            known_fingerprint,
+            known_hosts_path: known_hosts.display().to_string(),
+        })
     }
 
     async fn probe_upload_resume(

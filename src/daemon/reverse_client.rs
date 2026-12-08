@@ -12,7 +12,9 @@ use tonic::transport::server::Connected;
 use tracing::{info, warn};
 
 use crate::config::ReverseProxyClientConfig;
-use crate::daemon::gateway::auth::{ClientHandler, normalize_paths, parse_remote_target};
+use crate::daemon::gateway::auth::{
+    ClientHandler, new_shared_rejection, normalize_paths, parse_remote_target,
+};
 use crate::protocol::rpc as proto_rpc;
 
 use super::ssh_server::RemoteConnectInfo;
@@ -120,6 +122,7 @@ async fn connect_and_serve(config: &ReverseProxyClientConfig, state: &DaemonStat
     let (identity_file, _known_hosts_path) =
         normalize_paths(Some(&config.identity_file), Some(&config.known_hosts_path))
             .map_err(|e| anyhow!("failed to normalize paths: {}", e))?;
+    let host_key_policy = state.config.read().await.ssh.host_key_policy;
 
     info!(
         host = %target.host,
@@ -134,13 +137,28 @@ async fn connect_and_serve(config: &ReverseProxyClientConfig, state: &DaemonStat
     let mut ssh_config = client::Config::default();
     ssh_config.keepalive_interval = Some(config.keepalive_interval);
     let ssh_config = Arc::new(ssh_config);
+    let rejection = new_shared_rejection();
     let mut handle = client::connect(
         ssh_config,
         (target.host.as_str(), target.port),
-        ClientHandler::with_known_hosts(&target.host, target.port, &_known_hosts_path),
+        ClientHandler::with_policy(
+            &target.host,
+            target.port,
+            &_known_hosts_path,
+            host_key_policy,
+            rejection.clone(),
+        ),
     )
     .await
-    .map_err(|e| anyhow!("SSH connection failed: {}", e))?;
+    .map_err(
+        |e| match rejection.lock().expect("host key mutex poisoned").take() {
+            Some(rejection) => anyhow!(
+                "{}",
+                rejection.user_message(Some(&format!("xho host trust {}", config.server_address)))
+            ),
+            None => anyhow!("SSH connection failed: {}", e),
+        },
+    )?;
 
     // Authenticate with public key.
     let key = load_secret_key(&identity_file, None)

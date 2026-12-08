@@ -5,6 +5,8 @@ pub mod connection_manager;
 #[allow(dead_code)]
 pub mod gateway;
 #[allow(dead_code)]
+pub mod host_key;
+#[allow(dead_code)]
 pub mod jumpserver_engine;
 #[allow(dead_code)]
 pub mod proxy_server;
@@ -71,7 +73,9 @@ use crate::types::{CopyDirection, CopyFrame, CopySpec};
 
 use self::gateway::Gateway;
 use self::gateway::Route;
-use self::gateway::auth::AuthPrompter;
+use self::gateway::auth::{
+    AuthPrompter, EndpointTrustRequest, parse_remote_target, trust_endpoint,
+};
 use self::resolver::{ResolveResult, Resolver};
 use self::shell::build_final_command;
 
@@ -136,8 +140,9 @@ impl DaemonState {
     /// `Arc<RwLock<AppConfig>>`. On failure, logs the error and keeps the
     /// prior configuration unchanged.
     ///
-    /// Note: gateways are NOT rebuilt here — a full restart is needed for
-    /// gateway topology changes.
+    /// Note: swaps the `gateways`, `audit`, and `ssh` sections. Gateways are
+    /// NOT rebuilt here — a full restart is needed for gateway topology
+    /// changes; the `ssh` section is picked up per connection attempt.
     pub async fn reload_config(&self) {
         let new_config = match AppConfig::load(Some(&self.config_path)) {
             Ok(cfg) => cfg,
@@ -163,6 +168,7 @@ impl DaemonState {
         let mut config = self.config.write().await;
         config.gateways = new_config.gateways;
         config.audit = new_config.audit;
+        config.ssh = new_config.ssh;
         self.oversight.apply_config(&config);
         info!(
             config_path = %self.config_path.display(),
@@ -818,6 +824,19 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                     }
                 }
 
+                // Host-key trust ([ssh] host_key_policy = "ask"): confirm
+                // unknown keys with the user before the transfer opens SSH.
+                host_key::ensure_route_trusted(
+                    &state,
+                    &route,
+                    &target_input,
+                    host_key::TrustPrompt::Copy(host_key::CopyTrustPrompt {
+                        sender: &sender,
+                        inbound: &mut inbound,
+                    }),
+                )
+                .await?;
+
                 // Upload resume: validate the CLI's hints against remote
                 // partial state and tell it the effective offsets BEFORE it
                 // streams frames (the CLI waits for this ack).
@@ -1174,6 +1193,18 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                     .find_gateway_any(&route.gateway_name)
                     .await
                     .map(|g| g.kind());
+
+                // Host-key trust ([ssh] host_key_policy = "ask"): tunnels have
+                // no interactive channel — unknown keys are refused with the
+                // `xho host trust` hint.
+                host_key::ensure_route_trusted(
+                    &state,
+                    &route,
+                    &target,
+                    host_key::TrustPrompt::None,
+                )
+                .await?;
+
                 let (sess, mut pending_exec) = if open.argv.is_empty() {
                     (session::open_target_session(&state, &route).await?, None)
                 } else {
@@ -1280,6 +1311,19 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                         &downlink_sender,
                                         proto_rpc::session_response::Msg::Eof(
                                             proto_rpc::SessionEofIndication {},
+                                        ),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                session::SessionEvent::HostKeyRejected { message } => {
+                                    // Keep relaying host-key rejections as
+                                    // SessionError so multi-hop chains surface
+                                    // them at the originating CLI with exit 126.
+                                    let _ = send_session_msg(
+                                        &downlink_sender,
+                                        proto_rpc::session_response::Msg::Error(
+                                            proto_rpc::SessionError { message },
                                         ),
                                     )
                                     .await;
@@ -1715,6 +1759,98 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
             fingerprint,
         }))
     }
+
+    async fn trust_host_key(
+        &self,
+        request: Request<proto_rpc::TrustHostKeyRequest>,
+    ) -> Result<Response<proto_rpc::TrustHostKeyResponse>, Status> {
+        rpc_auth::authorize(&request, rpc_auth::RpcClass::Business)?;
+        let req = request.into_inner();
+        let state = self.state.clone();
+
+        let params = protocol::TrustHostKeyParams {
+            fingerprint: (!req.fingerprint.is_empty()).then_some(req.fingerprint),
+            accept_new: req.accept_new,
+            replace: req.replace,
+        };
+
+        match resolve_trust_target(&state, &req.target).await {
+            Ok(TrustTarget::Route(route)) => {
+                let gateway = state
+                    .find_gateway_any(&route.gateway_name)
+                    .await
+                    .ok_or_else(|| {
+                        Status::not_found(format!("gateway '{}' not found", route.gateway_name))
+                    })?;
+                let outcome = gateway
+                    .trust_host_key(&route.end_target, params)
+                    .await
+                    .map_err(|e| Status::unknown(e.user_message()))?;
+                Ok(Response::new(protocol::trust_outcome_to_rpc(outcome)))
+            }
+            Ok(TrustTarget::Endpoint(endpoint)) => {
+                // `user@host[:port]` targets trust against the daemon's own
+                // known_hosts file.
+                let config = state.config.read().await.clone();
+                let known_hosts_path = std::path::PathBuf::from(&config.ssh.known_hosts_path);
+                let outcome = trust_endpoint(
+                    &endpoint.host,
+                    endpoint.port,
+                    &known_hosts_path,
+                    config.ssh.connect_timeout,
+                    EndpointTrustRequest {
+                        fingerprint: params.fingerprint,
+                        accept_new: params.accept_new,
+                        replace: params.replace,
+                    },
+                )
+                .await
+                .map_err(|e| Status::unknown(format!("{e:#}")))?;
+                let (trust_state, algorithm, fingerprint, known_fingerprint) = outcome.into_parts();
+                Ok(Response::new(protocol::trust_outcome_to_rpc(
+                    protocol::TrustOutcome {
+                        state: trust_state,
+                        host: endpoint.host,
+                        port: endpoint.port,
+                        algorithm,
+                        fingerprint,
+                        known_fingerprint,
+                        known_hosts_path: known_hosts_path.display().to_string(),
+                    },
+                )))
+            }
+            Err(e) => Err(Status::not_found(format!("{e:#}"))),
+        }
+    }
+}
+
+/// A host-key trust target: either a resolved exec-style route or a raw
+/// `user@host[:port]` endpoint.
+enum TrustTarget {
+    Route(Route),
+    Endpoint(self::gateway::auth::RemoteTarget),
+}
+
+/// Resolve a trust target the same way `xho exec` resolves it; a raw
+/// `user@host[:port]` target always names an SSH endpoint directly and never
+/// routes through a gateway (fallback resolution would otherwise claim it).
+async fn resolve_trust_target(state: &DaemonState, target: &str) -> anyhow::Result<TrustTarget> {
+    if target.contains('@') {
+        let endpoint = parse_remote_target(target)
+            .with_context(|| format!("invalid trust target '{target}'"))?;
+        return Ok(TrustTarget::Endpoint(endpoint));
+    }
+    match resolve_target_with_merged_view(state, target).await {
+        Ok(resolved) => {
+            let route = resolved
+                .routes
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("no route for target '{target}'"))?;
+            Ok(TrustTarget::Route(route))
+        }
+        Err(resolve_error) => Err(resolve_error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,6 +1987,20 @@ async fn process_execute(
     } else {
         (None, None)
     };
+
+    // Host-key trust ([ssh] host_key_policy = "ask"): confirm unknown keys
+    // with the user before the SSH handshake runs.
+    host_key::ensure_route_trusted(
+        state,
+        &route,
+        &request.target,
+        host_key::TrustPrompt::Exec(host_key::ExecTrustPrompt {
+            sender,
+            inbound,
+            stdin: stdin_tx.as_ref(),
+        }),
+    )
+    .await?;
 
     let timeout_ms = request.timeout_ms;
     let stdin_enabled = request.stdin;
@@ -2126,6 +2276,20 @@ async fn process_interactive_execute(
             return Ok(());
         }
     }
+
+    // Host-key trust ([ssh] host_key_policy = "ask"): confirm unknown keys
+    // with the user before the SSH handshake runs.
+    host_key::ensure_route_trusted(
+        state,
+        &route,
+        &request.target,
+        host_key::TrustPrompt::Exec(host_key::ExecTrustPrompt {
+            sender,
+            inbound,
+            stdin: None,
+        }),
+    )
+    .await?;
 
     // Open interactive session via the unified TargetSession abstraction.
     let mut handle: session::InteractiveHandle = {
@@ -2850,6 +3014,7 @@ pub mod test_support {
 #[cfg(test)]
 mod list_servers_loop_tests {
     use super::*;
+    use crate::config::{DirectGatewayConfig, XhodGatewayConfig};
     use std::time::SystemTime;
 
     use hyper_util::rt::TokioIo;
@@ -2907,6 +3072,7 @@ mod list_servers_loop_tests {
     fn make_daemon_state(
         server_toml_path: &Path,
         extra_gateways: Vec<(String, Arc<dyn Gateway>)>,
+        config_gateways: Vec<GatewayConfig>,
         reverse_proxy_registry: Arc<ReverseProxyRegistry>,
     ) -> DaemonState {
         let mut config = AppConfig::default();
@@ -2914,6 +3080,7 @@ mod list_servers_loop_tests {
         config.server.local.enable = false;
         config.server.remote.enable = false;
         config.review.exec.enable = false;
+        config.gateways = config_gateways;
 
         let config_arc = Arc::new(RwLock::new(config));
         let auth_prompter: Arc<AuthPrompter> =
@@ -2971,7 +3138,12 @@ mod list_servers_loop_tests {
 
         // 1. Start the hub daemon (`ali-xhod`) with an empty reverse proxy registry.
         let hub_rp_registry = Arc::new(ReverseProxyRegistry::new());
-        let hub_state = make_daemon_state(&hub_servers, Vec::new(), hub_rp_registry.clone());
+        let hub_state = make_daemon_state(
+            &hub_servers,
+            Vec::new(),
+            Vec::new(),
+            hub_rp_registry.clone(),
+        );
         let hub_tx = spawn_in_process_daemon(hub_state).await;
 
         // 2. Start the edge daemon (`mbp1`) with a forward XhodGateway pointing to `ali-xhod`.
@@ -2982,6 +3154,7 @@ mod list_servers_loop_tests {
         let edge_state = make_daemon_state(
             &edge_servers,
             vec![("ali-xhod".to_string(), xhod_gw.clone())],
+            Vec::new(),
             Arc::new(ReverseProxyRegistry::new()),
         );
         let edge_tx = spawn_in_process_daemon(edge_state).await;
@@ -3118,5 +3291,238 @@ mod list_servers_loop_tests {
         let pool = xhod_gw.pool_status().await;
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].active, 0);
+    }
+
+    /// A gateway whose trust answers are scripted, mirroring a real gateway:
+    /// recording requests evolve the returned state.
+    struct TrustStubGateway {
+        gateway_name: String,
+        kind: gateway::GatewayKind,
+        state: std::sync::Mutex<protocol::TrustState>,
+        last_request: std::sync::Mutex<Option<protocol::TrustHostKeyParams>>,
+    }
+
+    impl TrustStubGateway {
+        fn new(gateway_name: &str, state: protocol::TrustState) -> Self {
+            Self {
+                gateway_name: gateway_name.to_string(),
+                kind: gateway::GatewayKind::Direct,
+                state: std::sync::Mutex::new(state),
+                last_request: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Gateway for TrustStubGateway {
+        fn name(&self) -> &str {
+            &self.gateway_name
+        }
+
+        fn kind(&self) -> gateway::GatewayKind {
+            self.kind
+        }
+
+        fn capabilities(&self) -> gateway::Capabilities {
+            gateway::Capabilities::EXEC
+        }
+
+        async fn open_exec_session(
+            &self,
+            _target: &str,
+            _argv: &[String],
+            _shell: &str,
+            _no_shell: bool,
+        ) -> Result<(Box<dyn session::TargetSession>, String), gateway::GatewayError> {
+            unimplemented!("not needed for trust forwarding tests")
+        }
+
+        async fn open_session(
+            &self,
+            _target: &str,
+        ) -> Result<Box<dyn session::TargetSession>, gateway::GatewayError> {
+            unimplemented!("not needed for trust forwarding tests")
+        }
+
+        async fn trust_host_key(
+            &self,
+            _target: &str,
+            request: protocol::TrustHostKeyParams,
+        ) -> Result<protocol::TrustOutcome, gateway::GatewayError> {
+            let accept_new = request.accept_new;
+            let replace = request.replace;
+            *self.last_request.lock().unwrap() = Some(request);
+            let mut state = *self.state.lock().unwrap();
+            if state == protocol::TrustState::Unknown && accept_new {
+                state = protocol::TrustState::Added;
+            }
+            if state == protocol::TrustState::Changed && replace {
+                state = protocol::TrustState::Replaced;
+            }
+            *self.state.lock().unwrap() = state;
+            Ok(protocol::TrustOutcome {
+                state,
+                host: "10.0.0.9".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint: "SHA256:offered".to_string(),
+                known_fingerprint: "SHA256:recorded".to_string(),
+                known_hosts_path: "/tmp/kh".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn trust_host_key_forwards_across_xhod_gateway() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let hub_servers = tmp.path().join("hub_server.toml");
+        std::fs::write(&hub_servers, "").unwrap();
+
+        let hub_stub = Arc::new(TrustStubGateway::new("srv", protocol::TrustState::Unknown));
+        let hub_config_gateways = vec![GatewayConfig::Direct(DirectGatewayConfig {
+            name: "srv".to_string(),
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            identity_file: String::new(),
+            password: None,
+            known_hosts_path: String::new(),
+        })];
+        let hub_state = make_daemon_state(
+            &hub_servers,
+            vec![("srv".to_string(), hub_stub.clone() as Arc<dyn Gateway>)],
+            hub_config_gateways,
+            Arc::new(ReverseProxyRegistry::new()),
+        );
+        let hub_tx = spawn_in_process_daemon(hub_state).await;
+
+        let edge_to_hub = connect_in_process_client(&hub_tx).await;
+        let xhod_gw =
+            Arc::new(XhodGateway::new_with_test_client("ali-xhod".to_string(), edge_to_hub).await);
+        let edge_servers = tmp.path().join("edge_server.toml");
+        std::fs::write(&edge_servers, "").unwrap();
+        let edge_config_gateways = vec![GatewayConfig::Xhod(XhodGatewayConfig {
+            name: "ali-xhod".to_string(),
+            address: "xho@127.0.0.1:0".to_string(),
+            identity_file: String::new(),
+            known_hosts_path: String::new(),
+        })];
+        let edge_state = make_daemon_state(
+            &edge_servers,
+            vec![("ali-xhod".to_string(), xhod_gw)],
+            edge_config_gateways,
+            Arc::new(ReverseProxyRegistry::new()),
+        );
+        let edge_tx = spawn_in_process_daemon(edge_state).await;
+        let mut edge_cli = connect_in_process_client(&edge_tx).await;
+
+        // Query: forwarded to the hub's stub, Unknown comes back with the
+        // stub's endpoint details.
+        let query = edge_cli
+            .trust_host_key(proto_rpc::TrustHostKeyRequest {
+                target: "ali-xhod:srv".to_string(),
+                fingerprint: String::new(),
+                accept_new: false,
+                replace: false,
+            })
+            .await
+            .expect("trust query must succeed")
+            .into_inner();
+        assert_eq!(query.state, proto_rpc::TrustState::Unknown as i32);
+        assert_eq!(query.host, "10.0.0.9");
+        assert_eq!(query.port, 22);
+        assert_eq!(query.fingerprint, "SHA256:offered");
+
+        // Record: accept_new + pinned fingerprint are forwarded intact.
+        let recorded = edge_cli
+            .trust_host_key(proto_rpc::TrustHostKeyRequest {
+                target: "ali-xhod:srv".to_string(),
+                fingerprint: "SHA256:offered".to_string(),
+                accept_new: true,
+                replace: false,
+            })
+            .await
+            .expect("trust record must succeed")
+            .into_inner();
+        assert_eq!(recorded.state, proto_rpc::TrustState::Added as i32);
+        let forwarded = hub_stub.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(forwarded.fingerprint.as_deref(), Some("SHA256:offered"));
+        assert!(forwarded.accept_new);
+        assert!(!forwarded.replace);
+    }
+
+    #[tokio::test]
+    async fn trust_host_key_forwards_across_reverse_proxy() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let edge_servers = tmp.path().join("edge_server.toml");
+        std::fs::write(&edge_servers, "").unwrap();
+
+        let edge_stub = Arc::new(TrustStubGateway::new("srv", protocol::TrustState::Unknown));
+        let edge_config_gateways = vec![GatewayConfig::Direct(DirectGatewayConfig {
+            name: "srv".to_string(),
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            identity_file: String::new(),
+            password: None,
+            known_hosts_path: String::new(),
+        })];
+        let edge_state = make_daemon_state(
+            &edge_servers,
+            vec![("srv".to_string(), edge_stub.clone() as Arc<dyn Gateway>)],
+            edge_config_gateways,
+            Arc::new(ReverseProxyRegistry::new()),
+        );
+        let edge_tx = spawn_in_process_daemon(edge_state).await;
+
+        // Register the edge as a reverse proxy node on the hub.
+        let hub_rp_registry = Arc::new(ReverseProxyRegistry::new());
+        let hub_servers = tmp.path().join("hub_server.toml");
+        std::fs::write(&hub_servers, "").unwrap();
+        let hub_state = make_daemon_state(
+            &hub_servers,
+            Vec::new(),
+            Vec::new(),
+            hub_rp_registry.clone(),
+        );
+        let hub_tx = spawn_in_process_daemon(hub_state).await;
+
+        let hub_to_edge = connect_in_process_client(&edge_tx).await;
+        let rp_gw: Arc<dyn Gateway> = Arc::new(reverse_proxy::ReverseProxyGateway::new(
+            "mbp1".to_string(),
+            hub_to_edge,
+            hub_rp_registry.clone(),
+        ));
+        hub_rp_registry
+            .register(
+                "mbp1",
+                rp_gw,
+                ReverseProxyNodeInfo {
+                    name: "mbp1".to_string(),
+                    peer_addr: None,
+                    fingerprint: "SHA256:test".to_string(),
+                    connected_at: std::time::SystemTime::now(),
+                    hostname: "mbp1.local".to_string(),
+                    user: "dev".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut hub_cli = connect_in_process_client(&hub_tx).await;
+        let response = hub_cli
+            .trust_host_key(proto_rpc::TrustHostKeyRequest {
+                target: "mbp1:srv".to_string(),
+                fingerprint: String::new(),
+                accept_new: true,
+                replace: false,
+            })
+            .await
+            .expect("trust via reverse proxy must succeed")
+            .into_inner();
+        assert_eq!(response.state, proto_rpc::TrustState::Added as i32);
+        assert_eq!(response.host, "10.0.0.9");
+        let forwarded = edge_stub.last_request.lock().unwrap().clone().unwrap();
+        assert!(forwarded.accept_new);
     }
 }

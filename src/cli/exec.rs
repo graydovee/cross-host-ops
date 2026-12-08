@@ -14,7 +14,7 @@ use crate::protocol::rpc;
 use crate::types::{FlagIntent, should_use_interactive_mode};
 
 use super::client::{ClientAccess, connect_data_client};
-use super::prompt::{prompt_for_auth_input, prompt_for_confirmation};
+use super::prompt::{confirm_host_key, prompt_for_auth_input, prompt_for_confirmation};
 
 /// Get the current terminal size as (cols, rows).
 /// Falls back to (80, 24) if the terminal size cannot be determined.
@@ -269,7 +269,22 @@ pub(crate) async fn run_command(
                     .map_err(|_| anyhow!("failed to send confirmation request"))?;
             }
             rpc::execute_response::Event::AuthPrompt(prompt) => {
-                let value = prompt_for_auth_input(&prompt.message, prompt.secret)?;
+                let value = if prompt.kind == "host_key" {
+                    if yes {
+                        // -y approves unknown host keys (changed keys are
+                        // still refused).
+                        "y".to_string()
+                    } else {
+                        // Confirm on the controlling terminal: stdin may be
+                        // a pipe carrying the exec payload.
+                        match confirm_host_key(&prompt.message, false) {
+                            Ok(true) => "y".to_string(),
+                            Ok(false) | Err(_) => "n".to_string(),
+                        }
+                    }
+                } else {
+                    prompt_for_auth_input(&prompt.message, prompt.secret)?
+                };
                 let Some(ref response_tx) = response_tx else {
                     return Err(anyhow!(
                         "received AuthPrompt but no response channel available"
@@ -444,7 +459,22 @@ pub(crate) async fn run_interactive(
                 write_raw_mode_diagnostic(&info.message)?;
             }
             rpc::execute_response::Event::AuthPrompt(prompt) => {
-                let value = prompt_for_auth_input(&prompt.message, prompt.secret)?;
+                let value = if prompt.kind == "host_key" {
+                    if yes {
+                        // -y approves unknown host keys (changed keys are
+                        // still refused).
+                        "y".to_string()
+                    } else {
+                        // The terminal is in raw mode: read the answer
+                        // byte-by-byte with manual echo from /dev/tty.
+                        match confirm_host_key(&prompt.message, true) {
+                            Ok(true) => "y".to_string(),
+                            Ok(false) | Err(_) => "n".to_string(),
+                        }
+                    }
+                } else {
+                    prompt_for_auth_input(&prompt.message, prompt.secret)?
+                };
                 tx.send(crate::protocol::execute_auth_input_request(
                     prompt.prompt_id,
                     value,

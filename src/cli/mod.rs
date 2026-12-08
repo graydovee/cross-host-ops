@@ -231,3 +231,26 @@ fn parse_timeout_ms(timeout: Option<&str>) -> Result<Option<u64>> {
         }
     }
 }
+
+#[cfg(test)]
+mod host_key_classification_tests {
+    use super::*;
+    use crate::protocol::rpc;
+
+    #[test]
+    fn host_key_text_maps_to_cannot_execute() {
+        let message = "[host key] host key for nas2:22 is not trusted (offered ssh-ed25519 SHA256:abc)\n  trust it with: xho host trust nas2";
+        match classify_daemon_error(message) {
+            XhoError::CannotExecute(text) => assert!(text.contains("xho host trust nas2")),
+            other => panic!("expected CannotExecute, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authorization_kind_maps_to_cannot_execute() {
+        match classify_daemon_error_kind(rpc::ErrorKind::Authorization, "denied") {
+            XhoError::CannotExecute(_) => {}
+            other => panic!("expected CannotExecute, got {other:?}"),
+        }
+    }
+}

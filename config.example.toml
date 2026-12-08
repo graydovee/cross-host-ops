@@ -65,6 +65,16 @@
 # ssh_config_path = "~/.ssh/config"
 # server_config_path = "~/.xho/server.toml"
 #
+# Outbound SSH host-key verification.
+#   "ask"         — confirm an unknown key with the user before the operation,
+#                    then record it (default)
+#   "accept-new"  — record and accept unknown keys at handshake
+#   "strict"      — refuse unknown keys until `xho host trust` records them
+# Changed keys are always refused. Control-plane connections (xhod gateways,
+# reverse proxy, bastions) follow the same policy.
+# host_key_policy = "ask"
+# known_hosts_path = "~/.xho/known_hosts"
+#
 # Fallback resolution order. Each entry is either:
 #   "local"       — resolve via local ~/.ssh/config
 #   "<name>"      — route through the named [[gateways]] entry

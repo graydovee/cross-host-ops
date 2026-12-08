@@ -5,11 +5,12 @@
 // known_hosts verification, TOTP generation) used by all Gateway
 // implementations.
 
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::BASE32_NOPAD;
@@ -21,7 +22,7 @@ use sha1::Sha1;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
-use crate::config::{AppConfig, MfaConfig, default_known_hosts_path, expand_tilde};
+use crate::config::{AppConfig, HostKeyPolicy, MfaConfig, default_known_hosts_path, expand_tilde};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -75,20 +76,14 @@ pub fn parse_remote_target(input: &str) -> Result<RemoteTarget> {
     Ok(RemoteTarget { host, port, user })
 }
 
-/// Connect to a remote target and retrieve its host key.
-/// Used by the CLI trust flow when adding new xhod hosts.
-pub async fn fetch_remote_host_key(
-    target: &RemoteTarget,
-    identity_file: &str,
-) -> Result<ssh_key::PublicKey> {
+/// Connect to a remote target and retrieve its host key with a handshake-only
+/// connection (no authentication). Used by the trust flows (`xho host trust`,
+/// `xho host add`) to display and record the offered key.
+pub async fn fetch_host_key(host: &str, port: u16) -> Result<ssh_key::PublicKey> {
     use std::sync::Mutex;
 
-    struct HostKeyCapture {
-        seen: Mutex<Option<ssh_key::PublicKey>>,
-    }
-
     struct CaptureHandler {
-        capture: Arc<HostKeyCapture>,
+        capture: Arc<Mutex<Option<ssh_key::PublicKey>>>,
     }
 
     impl client::Handler for CaptureHandler {
@@ -98,37 +93,22 @@ pub async fn fetch_remote_host_key(
             &mut self,
             server_public_key: &ssh_key::PublicKey,
         ) -> Result<bool, Self::Error> {
-            let mut seen = self.capture.seen.lock().expect("host key mutex poisoned");
-            *seen = Some(server_public_key.clone());
+            *self.capture.lock().expect("host key mutex poisoned") =
+                Some(server_public_key.clone());
             // Accept all keys — we capture and verify externally.
             Ok(true)
         }
     }
 
-    let capture = Arc::new(HostKeyCapture {
-        seen: Mutex::new(None),
-    });
+    let capture = Arc::new(Mutex::new(None));
     let handler = CaptureHandler {
         capture: capture.clone(),
     };
-    let client_config = Arc::new(client::Config::default());
-    let mut handle = client::connect(client_config, (target.host.as_str(), target.port), handler)
+    let handle = client::connect(Arc::new(client::Config::default()), (host, port), handler)
         .await
-        .with_context(|| format!("failed to connect to {}", target.address()))?;
-
-    // Authenticate to complete handshake
-    let key = load_secret_key(identity_file, None)
-        .with_context(|| format!("failed to load key {}", identity_file))?;
-    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-    let _auth = handle
-        .authenticate_publickey(
-            &target.user,
-            PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-        )
-        .await?;
+        .with_context(|| format!("failed to connect to {host}:{port}"))?;
 
     let host_key = capture
-        .seen
         .lock()
         .expect("host key mutex poisoned")
         .clone()
@@ -177,30 +157,48 @@ pub enum KnownHostState {
     Changed {
         algorithm: String,
         fingerprint: String,
+        /// Fingerprint of the key currently recorded in known_hosts.
+        known_fingerprint: String,
     },
 }
 
 /// Inspect the known_hosts file for a given host+port and public key.
+///
+/// Returns `Unknown` when the file has no entry for the host, `Changed` with
+/// the previously recorded fingerprint when the key differs, and an error when
+/// the file itself cannot be read or parsed.
 pub fn inspect_known_host(
     host: &str,
     port: u16,
     public_key: &ssh_key::PublicKey,
     path: &Path,
-) -> KnownHostState {
+) -> std::io::Result<KnownHostState> {
+    let algorithm = public_key.algorithm().to_string();
+    let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
     match known_hosts::check_known_hosts_path(host, port, public_key, path) {
-        Ok(true) => KnownHostState::Known,
-        Ok(false) => KnownHostState::Unknown {
-            algorithm: public_key.algorithm().to_string(),
-            fingerprint: public_key.fingerprint(HashAlg::Sha256).to_string(),
-        },
-        Err(russh::keys::Error::KeyChanged { .. }) => KnownHostState::Changed {
-            algorithm: public_key.algorithm().to_string(),
-            fingerprint: public_key.fingerprint(HashAlg::Sha256).to_string(),
-        },
-        Err(_) => KnownHostState::Unknown {
-            algorithm: public_key.algorithm().to_string(),
-            fingerprint: public_key.fingerprint(HashAlg::Sha256).to_string(),
-        },
+        Ok(true) => Ok(KnownHostState::Known),
+        Ok(false) => Ok(KnownHostState::Unknown {
+            algorithm,
+            fingerprint,
+        }),
+        Err(russh::keys::Error::KeyChanged { .. }) => {
+            let known_fingerprint = known_hosts::known_host_keys_path(host, port, path)
+                .ok()
+                .and_then(|keys| {
+                    keys.first()
+                        .map(|(_, key)| key.fingerprint(HashAlg::Sha256).to_string())
+                })
+                .unwrap_or_default();
+            Ok(KnownHostState::Changed {
+                algorithm,
+                fingerprint,
+                known_fingerprint,
+            })
+        }
+        Err(error) => Err(std::io::Error::other(format!(
+            "failed to read {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -213,6 +211,341 @@ pub fn trust_known_host(
 ) -> Result<()> {
     known_hosts::learn_known_hosts_path(host, port, public_key, path)
         .map_err(|error| anyhow!("failed to write known_hosts: {}", error))
+}
+
+/// Replace every recorded key for `host:port` with `public_key`.
+///
+/// The recorded entries are located via `known_host_keys_path` (line numbers)
+/// and removed by rewriting the file; the new entry is appended, mirroring
+/// `learn_known_hosts_path`'s line format.
+pub fn replace_known_host(
+    host: &str,
+    port: u16,
+    public_key: &ssh_key::PublicKey,
+    path: &Path,
+) -> Result<()> {
+    let recorded = known_hosts::known_host_keys_path(host, port, path)?;
+    let key_line = public_key
+        .to_openssh()
+        .map_err(|e| anyhow!("failed to serialize public key: {e}"))?;
+    let host_field = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let entry = format!("{host_field} {key_line}");
+
+    let mut lines: Vec<String> = match std::fs::read_to_string(path) {
+        Ok(content) => content.lines().map(str::to_string).collect(),
+        Err(_) => Vec::new(),
+    };
+    for (line_no, _) in recorded.iter().rev() {
+        if *line_no >= 1 && *line_no <= lines.len() {
+            lines.remove(line_no - 1);
+        }
+    }
+    lines.push(entry);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, lines.join("\n") + "\n")
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Host-key policy enforcement
+// ---------------------------------------------------------------------------
+
+/// Why an outbound SSH handshake was refused, carrying the details needed to
+/// report the offered key and the command that records it.
+#[derive(Clone, Debug)]
+pub enum HostKeyRejection {
+    /// The host key has no entry in the known_hosts file.
+    Unknown {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+    },
+    /// The host key differs from the recorded entry.
+    Changed {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        known_fingerprint: String,
+    },
+    /// The known_hosts file could not be read or parsed.
+    Unverifiable {
+        host: String,
+        port: u16,
+        reason: String,
+    },
+}
+
+impl std::error::Error for HostKeyRejection {}
+
+impl fmt::Display for HostKeyRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+            } => write!(
+                f,
+                "host key for {host}:{port} is not trusted (offered {algorithm} {fingerprint})"
+            ),
+            Self::Changed {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                known_fingerprint,
+            } => write!(
+                f,
+                "host key for {host}:{port} changed: recorded {known_fingerprint}, offered {algorithm} {fingerprint}"
+            ),
+            Self::Unverifiable { host, port, reason } => write!(
+                f,
+                "host key for {host}:{port} could not be verified: {reason}"
+            ),
+        }
+    }
+}
+
+impl HostKeyRejection {
+    /// The full daemon error text, prefixed with `[host key]` so the message
+    /// classifier maps it to `AUTHORIZATION` and the CLI reports exit 126.
+    pub fn user_message(&self, trust_hint: Option<&str>) -> String {
+        let mut message = format!("[host key] {self}");
+        if let Some(hint) = trust_hint {
+            match self {
+                Self::Unknown { .. } => message.push_str(&format!("\n  trust it with: {hint}")),
+                Self::Changed { .. } => {
+                    message.push_str(&format!("\n  re-trust with: {hint} --replace"))
+                }
+                Self::Unverifiable { .. } => {}
+            }
+        }
+        message
+    }
+}
+
+/// Shared slot a client handler writes a host-key rejection into so the
+/// connection builder can surface a typed error when russh reports a generic
+/// handshake failure.
+pub type SharedHostKeyRejection = Arc<std::sync::Mutex<Option<HostKeyRejection>>>;
+
+pub(crate) fn new_shared_rejection() -> SharedHostKeyRejection {
+    Arc::new(std::sync::Mutex::new(None))
+}
+
+fn take_rejection(rejection: &SharedHostKeyRejection) -> Option<HostKeyRejection> {
+    rejection.lock().expect("host key mutex poisoned").take()
+}
+
+/// Decide whether to accept `public_key` for `host:port` under `policy`.
+///
+/// Known keys are accepted; `AcceptNew` records unknown keys on first sight;
+/// everything else is refused with a [`HostKeyRejection`]. Changed keys are
+/// always refused.
+pub fn verify_host_key(
+    host: &str,
+    port: u16,
+    public_key: &ssh_key::PublicKey,
+    known_hosts_path: &Path,
+    policy: HostKeyPolicy,
+) -> Result<(), HostKeyRejection> {
+    match inspect_known_host(host, port, public_key, known_hosts_path) {
+        Ok(KnownHostState::Known) => Ok(()),
+        Ok(KnownHostState::Unknown {
+            algorithm,
+            fingerprint,
+        }) => {
+            let rejection = HostKeyRejection::Unknown {
+                host: host.to_string(),
+                port,
+                algorithm: algorithm.clone(),
+                fingerprint: fingerprint.clone(),
+            };
+            if policy == HostKeyPolicy::AcceptNew {
+                match trust_known_host(host, port, public_key, known_hosts_path) {
+                    Ok(()) => {
+                        info!(host, port, algorithm = %algorithm, fingerprint = %fingerprint,
+                            "learned new SSH host key (host_key_policy = accept-new)");
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        warn!(host, port, error = %format!("{error:#}"),
+                            "failed to record host key for accept-new policy");
+                    }
+                }
+            }
+            Err(rejection)
+        }
+        Ok(KnownHostState::Changed {
+            algorithm,
+            fingerprint,
+            known_fingerprint,
+        }) => {
+            warn!(host, port, algorithm = %algorithm, fingerprint = %fingerprint,
+                known_fingerprint = %known_fingerprint, "refusing changed SSH host key");
+            Err(HostKeyRejection::Changed {
+                host: host.to_string(),
+                port,
+                algorithm,
+                fingerprint,
+                known_fingerprint,
+            })
+        }
+        Err(error) => {
+            warn!(host, port, error = %error, "refusing SSH host key; known_hosts unreadable");
+            Err(HostKeyRejection::Unverifiable {
+                host: host.to_string(),
+                port,
+                reason: error.to_string(),
+            })
+        }
+    }
+}
+
+/// Trust operation for one endpoint, driving [`trust_endpoint`].
+#[derive(Clone, Debug, Default)]
+pub struct EndpointTrustRequest {
+    /// Only record the offered key when its SHA-256 fingerprint equals this
+    /// value (`SHA256:base64`).
+    pub fingerprint: Option<String>,
+    /// Record the key when the endpoint is currently unknown.
+    pub accept_new: bool,
+    /// Replace the recorded key when it changed.
+    pub replace: bool,
+}
+
+/// Result of a [`trust_endpoint`] call.
+#[derive(Clone, Debug)]
+pub enum EndpointTrustOutcome {
+    /// The recorded key matches; nothing was written.
+    Known {
+        algorithm: String,
+        fingerprint: String,
+    },
+    /// No recorded key and `accept_new` was not requested.
+    Unknown {
+        algorithm: String,
+        fingerprint: String,
+    },
+    /// The key was recorded.
+    Added {
+        algorithm: String,
+        fingerprint: String,
+    },
+    /// The changed key was replaced.
+    Replaced {
+        algorithm: String,
+        fingerprint: String,
+    },
+    /// The recorded key differs and `replace` was not requested.
+    Changed {
+        algorithm: String,
+        fingerprint: String,
+        known_fingerprint: String,
+    },
+}
+
+impl EndpointTrustOutcome {
+    /// Split into (state, algorithm, fingerprint, known_fingerprint) for
+    /// building a protocol-level trust outcome.
+    pub fn into_parts(self) -> (crate::protocol::TrustState, String, String, String) {
+        use crate::protocol::TrustState;
+        match self {
+            Self::Known {
+                algorithm,
+                fingerprint,
+            } => (TrustState::Known, algorithm, fingerprint, String::new()),
+            Self::Unknown {
+                algorithm,
+                fingerprint,
+            } => (TrustState::Unknown, algorithm, fingerprint, String::new()),
+            Self::Added {
+                algorithm,
+                fingerprint,
+            } => (TrustState::Added, algorithm, fingerprint, String::new()),
+            Self::Replaced {
+                algorithm,
+                fingerprint,
+            } => (TrustState::Replaced, algorithm, fingerprint, String::new()),
+            Self::Changed {
+                algorithm,
+                fingerprint,
+                known_fingerprint,
+            } => (
+                TrustState::Changed,
+                algorithm,
+                fingerprint,
+                known_fingerprint,
+            ),
+        }
+    }
+}
+
+/// Fetch the endpoint's host key, optionally verify a pinned fingerprint, and
+/// record it per `request`. Returns the resulting trust state.
+pub async fn trust_endpoint(
+    host: &str,
+    port: u16,
+    known_hosts_path: &Path,
+    connect_timeout: Duration,
+    request: EndpointTrustRequest,
+) -> Result<EndpointTrustOutcome> {
+    let key = timeout(connect_timeout, fetch_host_key(host, port))
+        .await
+        .map_err(|_| anyhow!("timed out fetching host key from {host}:{port}"))??;
+    let algorithm = key.algorithm().to_string();
+    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    if let Some(expected) = &request.fingerprint {
+        if expected != &fingerprint {
+            bail!("host key fingerprint mismatch: expected {expected}, offered {fingerprint}");
+        }
+    }
+    match inspect_known_host(host, port, &key, known_hosts_path)? {
+        KnownHostState::Known => Ok(EndpointTrustOutcome::Known {
+            algorithm,
+            fingerprint,
+        }),
+        KnownHostState::Unknown { .. } => {
+            if !request.accept_new {
+                return Ok(EndpointTrustOutcome::Unknown {
+                    algorithm,
+                    fingerprint,
+                });
+            }
+            trust_known_host(host, port, &key, known_hosts_path)?;
+            Ok(EndpointTrustOutcome::Added {
+                algorithm,
+                fingerprint,
+            })
+        }
+        KnownHostState::Changed {
+            known_fingerprint, ..
+        } => {
+            if !request.replace {
+                return Ok(EndpointTrustOutcome::Changed {
+                    algorithm,
+                    fingerprint,
+                    known_fingerprint,
+                });
+            }
+            replace_known_host(host, port, &key, known_hosts_path)?;
+            Ok(EndpointTrustOutcome::Replaced {
+                algorithm,
+                fingerprint,
+            })
+        }
+    }
 }
 
 /// Normalize identity_file and known_hosts_path, expanding ~ to the user's home.
@@ -228,22 +561,33 @@ pub fn normalize_paths(
 }
 
 // ---------------------------------------------------------------------------
-// SSH client handler (strict known_hosts verification)
+// SSH client handler (policy-enforced known_hosts verification)
 // ---------------------------------------------------------------------------
 
-/// SSH client handler with strict known-hosts verification.
+/// SSH client handler verifying server keys against the known_hosts file
+/// under the configured [`HostKeyPolicy`].
 pub(crate) struct ClientHandler {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
+    policy: HostKeyPolicy,
+    rejection: SharedHostKeyRejection,
 }
 
 impl ClientHandler {
-    pub(crate) fn with_known_hosts(host: &str, port: u16, known_hosts_path: &str) -> Self {
+    pub(crate) fn with_policy(
+        host: &str,
+        port: u16,
+        known_hosts_path: &str,
+        policy: HostKeyPolicy,
+        rejection: SharedHostKeyRejection,
+    ) -> Self {
         Self {
             host: host.to_string(),
             port,
             known_hosts_path: PathBuf::from(known_hosts_path),
+            policy,
+            rejection,
         }
     }
 }
@@ -255,37 +599,16 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_public_key: &ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        match inspect_known_host(
+        match verify_host_key(
             &self.host,
             self.port,
             server_public_key,
             &self.known_hosts_path,
+            self.policy,
         ) {
-            KnownHostState::Known => Ok(true),
-            KnownHostState::Unknown {
-                algorithm,
-                fingerprint,
-            } => {
-                warn!(
-                    host = %self.host,
-                    port = self.port,
-                    algorithm = %algorithm,
-                    fingerprint = %fingerprint,
-                    "rejecting unknown SSH host key; trust it with xho host add"
-                );
-                Ok(false)
-            }
-            KnownHostState::Changed {
-                algorithm,
-                fingerprint,
-            } => {
-                warn!(
-                    host = %self.host,
-                    port = self.port,
-                    algorithm = %algorithm,
-                    fingerprint = %fingerprint,
-                    "rejecting changed SSH host key"
-                );
+            Ok(()) => Ok(true),
+            Err(rejection) => {
+                *self.rejection.lock().expect("host key mutex poisoned") = Some(rejection);
                 Ok(false)
             }
         }
@@ -296,16 +619,8 @@ impl client::Handler for ClientHandler {
 // SSH connection establishment
 // ---------------------------------------------------------------------------
 
-/// Open an SSH connection to host:port using the given AppConfig for timeout
-/// and keepalive settings. Returns an opaque client handle.
-pub(crate) async fn connect_handle(
-    host: &str,
-    port: u16,
-    config: &AppConfig,
-) -> Result<Handle<ClientHandler>> {
-    connect_handle_with_known_hosts(host, port, config, &default_known_hosts_path()).await
-}
-
+/// Open an SSH connection to host:port using the given AppConfig for timeout,
+/// keepalive, and host-key policy settings. Returns an opaque client handle.
 pub(crate) async fn connect_handle_with_known_hosts(
     host: &str,
     port: u16,
@@ -319,17 +634,26 @@ pub(crate) async fn connect_handle_with_known_hosts(
         inactivity_timeout: config.ssh.inactivity_timeout,
         ..Default::default()
     };
-    let handle = timeout(
+    let rejection = new_shared_rejection();
+    let handler = ClientHandler::with_policy(
+        host,
+        port,
+        &known_hosts_path.display().to_string(),
+        config.ssh.host_key_policy,
+        rejection.clone(),
+    );
+    let connect = timeout(
         config.ssh.connect_timeout,
-        client::connect(
-            Arc::new(client_config),
-            (host, port),
-            ClientHandler::with_known_hosts(host, port, &known_hosts_path.display().to_string()),
-        ),
-    )
-    .await
-    .context("timed out opening SSH connection")??;
-    Ok(handle)
+        client::connect(Arc::new(client_config), (host, port), handler),
+    );
+    match connect.await {
+        Err(_) => Err(anyhow!("timed out opening SSH connection")),
+        Ok(Err(error)) => match take_rejection(&rejection) {
+            Some(rejection) => Err(anyhow::Error::new(rejection)),
+            None => Err(error.into()),
+        },
+        Ok(Ok(handle)) => Ok(handle),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -557,5 +881,150 @@ mod tests {
             normalize_paths(Some("/tmp/my_key"), Some("/tmp/known_hosts")).unwrap();
         assert_eq!(id_file, "/tmp/my_key");
         assert_eq!(kh_path, "/tmp/known_hosts");
+    }
+
+    // -- Host-key policy enforcement --------------------------------------
+
+    fn random_ed25519_key(_seed: u64) -> ssh_key::PublicKey {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
+            .expect("generate key")
+            .public_key()
+            .clone()
+    }
+
+    fn key_fingerprint(key: &ssh_key::PublicKey) -> String {
+        key.fingerprint(HashAlg::Sha256).to_string()
+    }
+
+    fn key_recorded(path: &Path, key: &ssh_key::PublicKey) -> bool {
+        let key_line = key.to_openssh().unwrap();
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .contains(&key_line)
+    }
+
+    #[test]
+    fn verify_host_key_matrix_covers_policy_and_known_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let server_key = random_ed25519_key(1);
+        let other_key = random_ed25519_key(2);
+
+        // Unknown + strict: refused, nothing recorded.
+        let rejection =
+            verify_host_key("h1", 22, &server_key, &kh, HostKeyPolicy::Strict).unwrap_err();
+        assert!(matches!(rejection, HostKeyRejection::Unknown { .. }));
+        assert!(!key_recorded(&kh, &server_key));
+
+        // Unknown + accept-new: accepted and recorded.
+        verify_host_key("h1", 22, &server_key, &kh, HostKeyPolicy::AcceptNew).unwrap();
+        assert!(key_recorded(&kh, &server_key));
+
+        // Known under both policies.
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            verify_host_key("h1", 22, &server_key, &kh, policy).unwrap();
+        }
+
+        // Changed under accept-new: refused with the recorded fingerprint.
+        // learn under a second host so h1's entry stays intact, then swap the
+        // recorded entry for h1 by re-learning other_key via replace semantics
+        // is NOT allowed here — write it directly to simulate a changed key.
+        let entry = format!("h1 {}", other_key.to_openssh().unwrap());
+        std::fs::write(&kh, format!("{entry}\n")).unwrap();
+        let rejection =
+            verify_host_key("h1", 22, &server_key, &kh, HostKeyPolicy::AcceptNew).unwrap_err();
+        let HostKeyRejection::Changed {
+            known_fingerprint,
+            fingerprint,
+            ..
+        } = rejection
+        else {
+            panic!("expected Changed rejection");
+        };
+        assert_eq!(fingerprint, key_fingerprint(&server_key));
+        assert_eq!(known_fingerprint, key_fingerprint(&other_key));
+    }
+
+    #[test]
+    fn verify_host_key_reports_unreadable_known_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the known_hosts file should be makes every read
+        // fail: the key must be refused as Unverifiable, not accepted.
+        let kh = dir.path().join("known_hosts");
+        std::fs::create_dir(&kh).unwrap();
+        let server_key = random_ed25519_key(3);
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            let rejection = verify_host_key("h2", 22, &server_key, &kh, policy).unwrap_err();
+            assert!(
+                matches!(rejection, HostKeyRejection::Unverifiable { .. }),
+                "expected Unverifiable under {policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_key_rejection_user_message_carries_prefix_and_hint() {
+        let rejection = HostKeyRejection::Unknown {
+            host: "nas2".to_string(),
+            port: 22,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint: "SHA256:abc".to_string(),
+        };
+        let message = rejection.user_message(Some("xho host trust nas2"));
+        assert!(message.starts_with("[host key] "));
+        assert!(message.contains("nas2:22"));
+        assert!(message.contains("SHA256:abc"));
+        assert!(message.contains("xho host trust nas2"));
+
+        let changed = HostKeyRejection::Changed {
+            host: "nas2".to_string(),
+            port: 22,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint: "SHA256:new".to_string(),
+            known_fingerprint: "SHA256:old".to_string(),
+        };
+        let message = changed.user_message(Some("xho host trust nas2"));
+        assert!(message.starts_with("[host key] "));
+        assert!(message.contains("SHA256:old"));
+        assert!(message.contains("SHA256:new"));
+        assert!(message.contains("--replace"));
+    }
+
+    #[test]
+    fn replace_known_host_rewrites_only_the_matching_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let server_key = random_ed25519_key(4);
+        let stale_key = random_ed25519_key(5);
+        let untouched_key = random_ed25519_key(6);
+        trust_known_host("other", 22, &untouched_key, &kh).unwrap();
+        trust_known_host("h3", 22, &stale_key, &kh).unwrap();
+
+        replace_known_host("h3", 22, &server_key, &kh).unwrap();
+
+        let content = std::fs::read_to_string(&kh).unwrap();
+        assert!(content.contains(&server_key.to_openssh().unwrap()));
+        assert!(!content.contains(&stale_key.to_openssh().unwrap()));
+        assert!(content.contains(&untouched_key.to_openssh().unwrap()));
+        // Re-inspecting now reports the new key as Known.
+        assert_eq!(
+            inspect_known_host("h3", 22, &server_key, &kh).unwrap(),
+            KnownHostState::Known
+        );
+    }
+
+    #[test]
+    fn non_standard_ports_use_bracketed_known_hosts_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let server_key = random_ed25519_key(7);
+        trust_known_host("h4", 2222, &server_key, &kh).unwrap();
+        let content = std::fs::read_to_string(&kh).unwrap();
+        assert!(content.contains("[h4]:2222"));
+        assert_eq!(
+            inspect_known_host("h4", 2222, &server_key, &kh).unwrap(),
+            KnownHostState::Known
+        );
     }
 }

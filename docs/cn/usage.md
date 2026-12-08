@@ -205,7 +205,31 @@ xho host list
 
 # 移除
 xho host remove prod
+
+# 信任目标的主机 key（别名、网关名、gateway:别名 或 user@host[:port]）
+xho host trust nas2
+xho host trust ali-xhod:nas2
+xho host trust prod
+
+# 固定指纹，或密钥变更后重新信任
+xho host trust nas2 --fingerprint SHA256:abcdef...
+xho host trust nas2 --replace
 ```
+
+### SSH 主机 key 信任
+
+出站 SSH 依据 `[ssh] host_key_policy` 对 `~/.xho/known_hosts` 校验服务器主机 key：
+
+| 策略 | 未知 key 行为 |
+|------|---------------|
+| `ask`（默认） | 交互式命令向你确认所提供的指纹，确认后记录 |
+| `accept-new` | 握手时记录并接受（OpenSSH `accept-new` 语义） |
+| `strict` | 拒绝，直到 `xho host trust` 记录 |
+
+密钥变更一律拒绝；确认无误后用 `xho host trust <目标> --replace` 重新信任。
+主机 key 拒绝以退出码 `126` 结束，并给出确切的 `xho host trust` 命令。
+透明 SSH 代理（`ssh node@xhod -p 2222`）不交互确认——请先用 `xho host trust`
+预信任目标。
 
 ### Token 管理
 
@@ -287,6 +311,9 @@ authorized_keys_path = "~/.xho/authorized_keys"
 
 [ssh]
 server_config_path = "~/.xho/server.toml"
+# 出站 SSH 的主机 key 策略："ask"（默认）| "accept-new" | "strict"
+host_key_policy = "ask"
+known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
 pty = true
 connect_timeout = "10s"

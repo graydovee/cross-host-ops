@@ -47,8 +47,7 @@ pub use self::review::{
 };
 pub use self::secret::{Secret, SecretConfig, SecretResolver, SecretSource};
 pub use self::server::{LocalServerConfig, ProxyServerConfig, RemoteServerConfig, ServerConfig};
-pub use self::ssh::FallbackEntry;
-pub use self::ssh::SshConfig;
+pub use self::ssh::{FallbackEntry, HostKeyPolicy, SshConfig};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -128,6 +127,7 @@ impl AppConfig {
         }
         self.ssh.ssh_config_path = expand_tilde(&self.ssh.ssh_config_path)?;
         self.ssh.server_config_path = expand_tilde(&self.ssh.server_config_path)?;
+        self.ssh.known_hosts_path = expand_tilde(&self.ssh.known_hosts_path)?;
         if let Some(vault_path) = &self.secret.vault_path {
             self.secret.vault_path = Some(expand_tilde(vault_path)?);
         }

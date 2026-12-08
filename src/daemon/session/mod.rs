@@ -41,6 +41,9 @@ pub enum SessionEvent {
     ExitSignal(String),
     /// The peer signaled end-of-file on the channel.
     Eof,
+    /// The operation was refused on host-key grounds; the message carries the
+    /// daemon-side `[host key]` text.
+    HostKeyRejected { message: String },
 }
 
 /// A request sent to a session's write half. "Start" operations (pty, env,
@@ -500,6 +503,7 @@ pub async fn drive_exec(
             // EOF only closes the output side. SSH may deliver exit-status
             // after EOF, so keep consuming events until the session closes.
             SessionEvent::Eof => continue,
+            SessionEvent::HostKeyRejected { message } => return Err(anyhow!(message)),
         }
     }
     Ok(255)
@@ -569,6 +573,11 @@ pub async fn drive_interactive(
                     return;
                 }
                 SessionEvent::Eof => continue,
+                SessionEvent::HostKeyRejected { message } => {
+                    let _ = stdout_tx.send(format!("{message}\n").into_bytes());
+                    let _ = exit_tx.send(255);
+                    return;
+                }
             }
         }
         let _ = exit_tx.send(255);

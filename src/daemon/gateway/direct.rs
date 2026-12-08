@@ -28,7 +28,7 @@ use crate::daemon::shell::{build_final_command, resolve_shell};
 use crate::protocol::ServerListRow;
 use crate::types::ServerListSource;
 
-use super::auth::AuthPrompter;
+use super::auth::{AuthPrompter, EndpointTrustRequest, HostKeyRejection, trust_endpoint};
 use super::{Capabilities, Gateway, GatewayError, GatewayKind};
 
 // ---------------------------------------------------------------------------
@@ -277,10 +277,12 @@ impl DirectGateway {
     }
 
     /// Acquire (or create) a pooled handle lease for the resolved target,
-    /// discarding a dead handle and retrying once.
+    /// discarding a dead handle and retrying once. `target_hint` is the
+    /// user-facing target string used in host-key trust guidance.
     async fn checkout_handle(
         &self,
         resolved: &ResolvedTarget,
+        target_hint: &str,
     ) -> Result<PoolLease<DirectPoolKey, PooledHandle>, GatewayError> {
         let key = DirectPoolKey::from_resolved(resolved);
         for attempt in 0..=1 {
@@ -298,11 +300,18 @@ impl DirectGateway {
                     )
                     .await
                     .map_err(|e| {
-                        GatewayError::transport(anyhow!(
-                            "failed to connect to {}: {}",
-                            key_for_error.label(),
-                            e
-                        ))
+                        if let Some(rejection) = e.downcast_ref::<HostKeyRejection>() {
+                            GatewayError::host_key(anyhow!(
+                                rejection
+                                    .user_message(Some(&format!("xho host trust {target_hint}")))
+                            ))
+                        } else {
+                            GatewayError::transport(anyhow!(
+                                "failed to connect to {}: {}",
+                                key_for_error.label(),
+                                e
+                            ))
+                        }
                     })?;
                     Ok::<PooledHandle, GatewayError>(PooledHandle { handle, exit_code })
                 }),
@@ -344,8 +353,9 @@ impl DirectGateway {
     async fn open_pooled_session(
         &self,
         resolved: &ResolvedTarget,
+        target_hint: &str,
     ) -> Result<Box<dyn TargetSession>, GatewayError> {
-        let lease = self.checkout_handle(resolved).await?;
+        let lease = self.checkout_handle(resolved, target_hint).await?;
         let channel = match lease.resource().handle.channel_open_session().await {
             Ok(channel) => channel,
             Err(e) => {
@@ -397,13 +407,13 @@ impl Gateway for DirectGateway {
         let resolved = self.resolve_target(target).await?;
         let eff_shell = Self::effective_shell(shell, no_shell, &resolved);
         let command = build_final_command(argv, &eff_shell);
-        let session = self.open_pooled_session(&resolved).await?;
+        let session = self.open_pooled_session(&resolved, target).await?;
         Ok((session, command))
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
         let resolved = self.resolve_target(target).await?;
-        self.open_pooled_session(&resolved).await
+        self.open_pooled_session(&resolved, target).await
     }
 
     async fn list_servers(&self) -> Result<Vec<ServerListRow>, GatewayError> {
@@ -426,6 +436,38 @@ impl Gateway for DirectGateway {
 
     async fn prune_idle(&self) {
         self.pool.prune_idle_with(|conn| conn.is_alive());
+    }
+
+    async fn trust_host_key(
+        &self,
+        target: &str,
+        request: crate::protocol::TrustHostKeyParams,
+    ) -> Result<crate::protocol::TrustOutcome, GatewayError> {
+        let resolved = self.resolve_target(target).await?;
+        let connect_timeout = self.config.read().await.ssh.connect_timeout;
+        let outcome = trust_endpoint(
+            &resolved.host,
+            resolved.port,
+            Path::new(&self.known_hosts_path),
+            connect_timeout,
+            EndpointTrustRequest {
+                fingerprint: request.fingerprint,
+                accept_new: request.accept_new,
+                replace: request.replace,
+            },
+        )
+        .await
+        .map_err(GatewayError::transport)?;
+        let (state, algorithm, fingerprint, known_fingerprint) = outcome.into_parts();
+        Ok(crate::protocol::TrustOutcome {
+            state,
+            host: resolved.host,
+            port: resolved.port,
+            algorithm,
+            fingerprint,
+            known_fingerprint,
+            known_hosts_path: self.known_hosts_path.clone(),
+        })
     }
 }
 

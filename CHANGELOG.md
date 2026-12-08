@@ -17,6 +17,11 @@
      Entries are grouped per released version (## v0.x.y matching a git tag); released sections are frozen.
      While the next tag is undecided, write new entries under ## v0.5.7 and rename it when the tag is cut. -->
 
+## latest
+
+- 2026-12-08 [bug] Inventory targets now get a working host-key trust flow under the new `[ssh] host_key_policy` (default `ask`: confirm the fingerprint once, then it is recorded), and refusals exit 126 with the exact trust command instead of a retriable transport error.
+- 2026-12-08 [feat] `xho host trust <target>` inspects or records a target's SSH host key (`--fingerprint` to pin, `--replace` after a verified key change), working through gateways and reverse proxies.
+
 ## v0.5.11
 
 - 2026-12-03 [bug] jumpserver asset selection now falls back to a unique hostname match when the exact-IP lookup has no single result, instead of failing.

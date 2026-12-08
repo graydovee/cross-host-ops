@@ -220,6 +220,21 @@ pub enum HostCommand {
     /// List all configured jump hosts.
     #[command(about = "List all configured jump hosts")]
     List,
+    /// Inspect or record a target's SSH host key in the daemon's known_hosts
+    /// file. TARGET resolves like `xho exec`: alias, gateway name,
+    /// `gateway:alias`, `_self`, or `user@host[:port]`.
+    #[command(about = "Trust a target's SSH host key")]
+    Trust {
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Only record the offered key when its SHA-256 fingerprint equals
+        /// this value (`SHA256:base64`).
+        #[arg(long = "fingerprint", value_name = "SHA256")]
+        fingerprint: Option<String>,
+        /// Replace a changed key.
+        #[arg(long = "replace")]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

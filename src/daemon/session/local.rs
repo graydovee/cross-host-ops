@@ -1027,7 +1027,9 @@ mod tests {
                     code = Some(c);
                     break;
                 }
-                SessionEvent::ExitSignal(_) | SessionEvent::Eof => break,
+                SessionEvent::ExitSignal(_)
+                | SessionEvent::Eof
+                | SessionEvent::HostKeyRejected { .. } => break,
             }
         }
         assert_eq!(stdout, b"hello");

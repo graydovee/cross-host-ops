@@ -110,3 +110,52 @@ proptest! {
         }
     }
 }
+
+// `xho host trust` parsing: the target plus optional fingerprint/replace flags
+// must round-trip through clap into HostCommand::Trust.
+#[test]
+fn trust_subcommand_parses_target_and_flags() {
+    let cli = ArunCli::try_parse_from([
+        "xho",
+        "host",
+        "trust",
+        "ali-xhod:nas2",
+        "--fingerprint",
+        "SHA256:abc",
+        "--replace",
+    ])
+    .expect("trust subcommand must parse");
+    match cli.command {
+        ArunCommand::Host {
+            command:
+                HostCommand::Trust {
+                    target,
+                    fingerprint,
+                    replace,
+                },
+        } => {
+            assert_eq!(target, "ali-xhod:nas2");
+            assert_eq!(fingerprint.as_deref(), Some("SHA256:abc"));
+            assert!(replace);
+        }
+        other => panic!("expected Host {{ Trust {{ .. }} }}, got {other:?}"),
+    }
+
+    let cli = ArunCli::try_parse_from(["xho", "host", "trust", "nas2"])
+        .expect("bare trust target must parse");
+    match cli.command {
+        ArunCommand::Host {
+            command:
+                HostCommand::Trust {
+                    target,
+                    fingerprint,
+                    replace,
+                },
+        } => {
+            assert_eq!(target, "nas2");
+            assert!(fingerprint.is_none());
+            assert!(!replace);
+        }
+        other => panic!("expected Host {{ Trust {{ .. }} }}, got {other:?}"),
+    }
+}

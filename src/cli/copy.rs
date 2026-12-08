@@ -16,7 +16,7 @@ use crate::types::{CopyDirection, CopyFrame, CopySpec};
 
 use super::client::connect_local_copy_client;
 use super::progress::CopyProgressReporter;
-use super::prompt::prompt_for_auth_input;
+use super::prompt::{confirm_host_key, prompt_for_auth_input};
 
 /// Sidecar for a resumable download: JSON kept next to the `.part` file,
 /// fingerprinting the remote source so the next `--resume` run can validate
@@ -253,7 +253,22 @@ pub(crate) async fn run_copy(
                 .ok_or_else(|| anyhow!("copy stream returned empty event"))?
             {
                 rpc::copy_response::Event::AuthPrompt(prompt) => {
-                    let value = prompt_for_auth_input(&prompt.message, prompt.secret)?;
+                    let value = if prompt.kind == "host_key" {
+                        if yes {
+                            // -y approves unknown host keys (changed keys are
+                            // still refused).
+                            "y".to_string()
+                        } else {
+                            // Confirm on the controlling terminal: stdin may
+                            // be a pipe carrying the upload payload.
+                            match confirm_host_key(&prompt.message, false) {
+                                Ok(true) => "y".to_string(),
+                                Ok(false) | Err(_) => "n".to_string(),
+                            }
+                        }
+                    } else {
+                        prompt_for_auth_input(&prompt.message, prompt.secret)?
+                    };
                     tx.send(crate::protocol::copy_auth_input_request(
                         prompt.prompt_id,
                         value,

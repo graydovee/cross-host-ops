@@ -298,7 +298,7 @@ pub struct AuthPrompt {
 
 **Authentication data flow**: Gateway needs input → `(auth_prompter)(prompt)` → daemon forwards `AuthPrompt` to CLI via gRPC → CLI displays prompt and reads input → sends back to daemon via gRPC → passes to Gateway to complete authentication.
 
-`auth.rs` also provides shared utilities: `parse_remote_target()` (parses `[user@]host[:port]`), known_hosts verification, and remote host key retrieval (trust-on-first-use).
+`auth.rs` also provides shared utilities: `parse_remote_target()` (parses `[user@]host[:port]`), host-key verification under `[ssh] host_key_policy` (default `ask`: the interactive command confirms the fingerprint, `accept-new` records at handshake, `strict` refuses), and host-key retrieval/recording for `xho host trust`.
 
 ## Backend-agnostic Utilities
 

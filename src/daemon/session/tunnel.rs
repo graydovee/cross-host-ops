@@ -194,8 +194,16 @@ async fn driver(
                         let _ = events_tx.send(SessionEvent::Eof);
                     }
                     Some(r::session_response::Msg::Error(e)) => {
-                        let _ = events_tx.send(SessionEvent::Stderr(format!("{}\n", e.message).into_bytes()));
-                        let _ = events_tx.send(SessionEvent::ExitStatus(255));
+                        if e.message.contains("[host key]") {
+                            let _ = events_tx.send(SessionEvent::HostKeyRejected {
+                                message: e.message,
+                            });
+                        } else {
+                            let _ = events_tx.send(SessionEvent::Stderr(
+                                format!("{}\n", e.message).into_bytes(),
+                            ));
+                            let _ = events_tx.send(SessionEvent::ExitStatus(255));
+                        }
                     }
                     None => {}
                 },

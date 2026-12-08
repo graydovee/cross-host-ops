@@ -13,9 +13,9 @@ use russh::keys::ssh_key;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-use crate::config::default_known_hosts_path;
+use crate::config::HostKeyPolicy;
 use crate::daemon::gateway::auth::{
-    ClientHandler, authenticate_with_password, parse_remote_target,
+    ClientHandler, authenticate_with_password, new_shared_rejection, parse_remote_target,
 };
 use crate::daemon::ssh_server::remote_subsystem_name;
 use crate::protocol::rpc;
@@ -30,6 +30,7 @@ pub(crate) async fn bootstrap_authorize(
     addr: &str,
     token: &str,
     identity_file: &Path,
+    known_hosts_path: &Path,
 ) -> Result<()> {
     let target =
         parse_remote_target(addr).with_context(|| format!("failed to parse address {addr}"))?;
@@ -42,6 +43,7 @@ pub(crate) async fn bootstrap_authorize(
     let user_owned = target.user.clone();
     let token_owned = token.to_string();
     let port = target.port;
+    let known_hosts_owned = known_hosts_path.display().to_string();
 
     let endpoint = Endpoint::from_static("http://[::]:50051");
     let channel: Channel = endpoint
@@ -49,8 +51,9 @@ pub(crate) async fn bootstrap_authorize(
             let host = host_owned.clone();
             let user = user_owned.clone();
             let token = token_owned.clone();
+            let known_hosts = known_hosts_owned.clone();
             async move {
-                open_rpc_stream(&host, port, &user, &token)
+                open_rpc_stream(&host, port, &user, &token, &known_hosts)
                     .await
                     .map(TokioIo::new)
                     .map_err(std::io::Error::other)
@@ -92,21 +95,36 @@ pub(crate) async fn bootstrap_authorize(
 
 /// Open a fresh SSH session to `host:port`, authenticate with `token`, and
 /// return the `xho-rpc` subsystem stream wrapped for tonic.
+///
+/// The host key is verified strictly against `known_hosts_path`: the trust
+/// flows (`xho host add` / `xho host trust`) record it before bootstrap runs.
 async fn open_rpc_stream(
     host: &str,
     port: u16,
     user: &str,
     token: &str,
+    known_hosts_path: &str,
 ) -> Result<russh::ChannelStream<client::Msg>> {
     let client_config = client::Config::default();
-    let known_hosts_path = default_known_hosts_path();
+    let rejection = new_shared_rejection();
     let mut handle = client::connect(
         Arc::new(client_config),
         (host, port),
-        ClientHandler::with_known_hosts(host, port, &known_hosts_path.display().to_string()),
+        ClientHandler::with_policy(
+            host,
+            port,
+            known_hosts_path,
+            HostKeyPolicy::Strict,
+            rejection.clone(),
+        ),
     )
     .await
-    .map_err(|e| anyhow!("SSH connection to {host}:{port} failed: {e}"))?;
+    .map_err(
+        |e| match rejection.lock().expect("host key mutex poisoned").take() {
+            Some(rejection) => anyhow!("{}", rejection.user_message(None)),
+            None => anyhow!("SSH connection to {host}:{port} failed: {e}"),
+        },
+    )?;
 
     authenticate_with_password(&mut handle, user, token)
         .await

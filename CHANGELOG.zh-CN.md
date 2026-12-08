@@ -7,6 +7,11 @@
      条目按发布版本分组（## v0.x.y 对应 git tag），已发布小节冻结；下一版未定稿时写入 ## v0.5.7。
      完整规则见 AGENTS.md 与 CHANGELOG.md 头部注释。 -->
 
+## latest
+
+- 2026-12-08 [bug] 清单目标现在有可用的主机 key 信任流程（新增 `[ssh] host_key_policy`，默认 `ask`：确认一次指纹后自动记录），拒绝以退出码 126 给出确切的信任命令，不再误报为可重试的传输错误。
+- 2026-12-08 [feat] 新增 `xho host trust <目标>`：查看或记录目标的 SSH 主机 key（`--fingerprint` 固定指纹、`--replace` 在确认密钥变更后重新信任），经网关与 reverse proxy 同样可用。
+
 ## v0.5.11
 
 - 2026-12-03 [bug] jumpserver 资产匹配在精确 IP 没有唯一结果时改为按主机名唯一匹配兜底，不再直接失败。

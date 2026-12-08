@@ -8,11 +8,43 @@ use super::duration::{
     serialize_optional_duration,
 };
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostKeyPolicy {
+    /// Refuse unknown host keys at handshake; the interactive front-end
+    /// confirms the offered fingerprint with the user before the operation
+    /// and records it on approval. `xho host trust` records it
+    /// non-interactively.
+    #[default]
+    Ask,
+    /// Record and accept unknown host keys at handshake (OpenSSH
+    /// StrictHostKeyChecking=accept-new). Changed keys are refused.
+    AcceptNew,
+    /// Refuse unknown host keys until explicitly trusted with
+    /// `xho host trust`.
+    Strict,
+}
+
+impl fmt::Display for HostKeyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostKeyPolicy::Ask => write!(f, "ask"),
+            HostKeyPolicy::AcceptNew => write!(f, "accept-new"),
+            HostKeyPolicy::Strict => write!(f, "strict"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SshConfig {
     pub ssh_config_path: String,
     pub server_config_path: String,
+    /// known_hosts file verifying outbound SSH server keys. Empty falls back
+    /// to `<xho root>/known_hosts`.
+    pub known_hosts_path: String,
+    /// Host-key verification policy for outbound SSH connections.
+    pub host_key_policy: HostKeyPolicy,
     pub fallback: Vec<FallbackEntry>,
     /// When true, allocate PTY by default unless --no-tty overrides.
     pub tty: bool,
@@ -52,6 +84,8 @@ impl Default for SshConfig {
         Self {
             ssh_config_path: "~/.ssh/config".to_string(),
             server_config_path: "~/.xho/server.toml".to_string(),
+            known_hosts_path: "~/.xho/known_hosts".to_string(),
+            host_key_policy: HostKeyPolicy::Ask,
             fallback: vec![FallbackEntry::Local],
             tty: true,
             stdin: false,
@@ -109,5 +143,44 @@ impl fmt::Display for FallbackEntry {
             FallbackEntry::Local => write!(f, "local"),
             FallbackEntry::Gateway(name) => write!(f, "{}", name),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_key_policy_parses_kebab_case_values() {
+        assert_eq!(
+            serde_json::from_str::<HostKeyPolicy>("\"ask\"").unwrap(),
+            HostKeyPolicy::Ask
+        );
+        assert_eq!(
+            serde_json::from_str::<HostKeyPolicy>("\"accept-new\"").unwrap(),
+            HostKeyPolicy::AcceptNew
+        );
+        assert_eq!(
+            serde_json::from_str::<HostKeyPolicy>("\"strict\"").unwrap(),
+            HostKeyPolicy::Strict
+        );
+        assert!(serde_json::from_str::<HostKeyPolicy>("\"accept_new\"").is_err());
+    }
+
+    #[test]
+    fn ssh_config_defaults_ask_and_known_hosts() {
+        let config = SshConfig::default();
+        assert_eq!(config.host_key_policy, HostKeyPolicy::Ask);
+        assert!(config.known_hosts_path.ends_with(".xho/known_hosts"));
+        assert_eq!(config.host_key_policy.to_string(), "ask");
+        assert_eq!(HostKeyPolicy::AcceptNew.to_string(), "accept-new");
+        assert_eq!(HostKeyPolicy::Strict.to_string(), "strict");
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let config: SshConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.host_key_policy, HostKeyPolicy::Ask);
+        assert!(config.known_hosts_path.ends_with(".xho/known_hosts"));
     }
 }

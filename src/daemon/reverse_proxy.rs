@@ -487,6 +487,35 @@ impl Gateway for ReverseProxyGateway {
         // No-op: the reverse proxy connection lifetime is managed by the
         // SSH channel, not by idle pruning.
     }
+
+    async fn trust_host_key(
+        &self,
+        target: &str,
+        request: crate::protocol::TrustHostKeyParams,
+    ) -> Result<crate::protocol::TrustOutcome, GatewayError> {
+        // Always forward: the node daemon opens every outbound connection,
+        // including its own control-plane dial to the hub.
+        let mut client = (*self.client.lock().await).clone();
+        let response = client
+            .trust_host_key(protocol::rpc::TrustHostKeyRequest {
+                target: target.to_string(),
+                fingerprint: request.fingerprint.unwrap_or_default(),
+                accept_new: request.accept_new,
+                replace: request.replace,
+            })
+            .await
+            .map_err(|status| {
+                if status.code() == tonic::Code::Unimplemented {
+                    GatewayError::unsupported(anyhow!(
+                        "reverse proxy node does not support host-key trust; upgrade it"
+                    ))
+                } else {
+                    GatewayError::transport(anyhow!("trust_host_key RPC failed: {}", status))
+                }
+            })?
+            .into_inner();
+        Ok(protocol::trust_outcome_from_rpc(response))
+    }
 }
 
 #[cfg(test)]

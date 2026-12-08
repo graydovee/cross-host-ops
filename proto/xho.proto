@@ -14,6 +14,10 @@ service XhoRpc {
   rpc TokenList(TokenListRequest) returns (TokenListResponse);
   rpc TokenInvalidate(TokenInvalidateRequest) returns (TokenInvalidateResponse);
   rpc BootstrapAuthorize(BootstrapAuthorizeRequest) returns (BootstrapAuthorizeResponse);
+  // Record (or inspect) a host key in the daemon's known_hosts file for the
+  // resolved target. Callers forward this across gateways so the trust is
+  // written on the daemon that actually opens the outbound SSH connection.
+  rpc TrustHostKey(TrustHostKeyRequest) returns (TrustHostKeyResponse);
   // Transparent multi-hop session tunnel. The caller (another xhod's proxy or
   // tunnel) opens a raw session-channel-shaped stream to an end target resolved
   // by the receiving xhod, enabling ssh/scp/sftp to reach machines behind it.
@@ -449,4 +453,46 @@ message BootstrapAuthorizeResponse {
   bool appended = 1;
   bool already_present = 2;
   string fingerprint = 3;
+}
+
+// --- Host-key trust ---
+
+enum TrustState {
+  TRUST_STATE_UNSPECIFIED = 0;
+  // The recorded key matches; nothing was written.
+  TRUST_STATE_KNOWN = 1;
+  // No recorded key and nothing was written (query without accept).
+  TRUST_STATE_UNKNOWN = 2;
+  // The key was recorded (first trust).
+  TRUST_STATE_ADDED = 3;
+  // A changed key was replaced (replace requested).
+  TRUST_STATE_REPLACED = 4;
+  // The recorded key differs and nothing was written (no replace requested).
+  TRUST_STATE_CHANGED = 5;
+}
+
+message TrustHostKeyRequest {
+  // Target resolved like `xho exec`: alias, gateway name, `gateway:alias`,
+  // `_self`, or `user@host[:port]`.
+  string target = 1;
+  // Only record the offered key when its SHA-256 fingerprint equals this
+  // value (`SHA256:base64`). Empty = no pin.
+  string fingerprint = 2;
+  // Record the key when the endpoint is currently unknown.
+  bool accept_new = 3;
+  // Replace the recorded key when it changed.
+  bool replace = 4;
+}
+
+message TrustHostKeyResponse {
+  TrustState state = 1;
+  // The endpoint the trust decision applies to.
+  string host = 2;
+  uint32 port = 3;
+  string algorithm = 4;
+  string fingerprint = 5;
+  // Recorded fingerprint when state is TRUST_STATE_CHANGED (empty otherwise).
+  string known_fingerprint = 6;
+  // known_hosts file the decision applies to (resolved, tilde-expanded).
+  string known_hosts_path = 7;
 }

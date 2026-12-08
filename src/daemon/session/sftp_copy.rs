@@ -60,6 +60,7 @@ pub(crate) async fn open_sftp(sess: Box<dyn TargetSession>) -> Result<SftpSessio
                 }
                 super::SessionEvent::ExitStatus(_)
                 | super::SessionEvent::ExitSignal(_)
+                | super::SessionEvent::HostKeyRejected { .. }
                 | super::SessionEvent::Eof => {
                     let _ = wr.shutdown().await;
                     break;

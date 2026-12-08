@@ -24,10 +24,9 @@ use russh::client::{self};
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::warn;
 
 use crate::config::{AppConfig, DirectAuth};
-use crate::daemon::gateway::auth::{KnownHostState, inspect_known_host};
+use crate::daemon::gateway::auth::{SharedHostKeyRejection, new_shared_rejection, verify_host_key};
 
 use super::{SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession};
 
@@ -48,13 +47,16 @@ pub(crate) async fn connect_authenticated(
     known_hosts_path: &std::path::Path,
 ) -> Result<(client::Handle<ClientHandler>, Arc<AtomicU32>)> {
     let exit_code = Arc::new(AtomicU32::new(NO_EXIT));
+    let rejection = new_shared_rejection();
     let handler = ClientHandler {
         exit_code: exit_code.clone(),
         host: host.to_string(),
         port,
         known_hosts_path: known_hosts_path.to_path_buf(),
+        policy: config.ssh.host_key_policy,
+        rejection: rejection.clone(),
     };
-    let mut handle = connect_handle(host, port, config, handler).await?;
+    let mut handle = connect_handle(host, port, config, handler, rejection).await?;
     match auth {
         DirectAuth::Key { identity_file } => {
             authenticate_with_key(&mut handle, user, identity_file).await?;
@@ -69,13 +71,16 @@ pub(crate) async fn connect_authenticated(
     Ok((handle, exit_code))
 }
 
-/// russh client handler that accepts any host key and captures the remote
-/// process's exit status in a shared atomic (reliable fallback).
+/// russh client handler enforcing the configured host-key policy and
+/// capturing the remote process's exit status in a shared atomic (reliable
+/// fallback when `channel.wait()` drops `ExitStatus`).
 pub(crate) struct ClientHandler {
     exit_code: Arc<AtomicU32>,
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
+    policy: crate::config::HostKeyPolicy,
+    rejection: SharedHostKeyRejection,
 }
 
 impl client::Handler for ClientHandler {
@@ -85,32 +90,16 @@ impl client::Handler for ClientHandler {
         &mut self,
         key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        match inspect_known_host(&self.host, self.port, key, &self.known_hosts_path) {
-            KnownHostState::Known => Ok(true),
-            KnownHostState::Unknown {
-                algorithm,
-                fingerprint,
-            } => {
-                warn!(
-                    host = %self.host,
-                    port = self.port,
-                    algorithm = %algorithm,
-                    fingerprint = %fingerprint,
-                    "rejecting unknown SSH host key; trust it with xho host add"
-                );
-                Ok(false)
-            }
-            KnownHostState::Changed {
-                algorithm,
-                fingerprint,
-            } => {
-                warn!(
-                    host = %self.host,
-                    port = self.port,
-                    algorithm = %algorithm,
-                    fingerprint = %fingerprint,
-                    "rejecting changed SSH host key"
-                );
+        match verify_host_key(
+            &self.host,
+            self.port,
+            key,
+            &self.known_hosts_path,
+            self.policy,
+        ) {
+            Ok(()) => Ok(true),
+            Err(rejection) => {
+                *self.rejection.lock().expect("host key mutex poisoned") = Some(rejection);
                 Ok(false)
             }
         }
@@ -145,19 +134,25 @@ async fn connect_handle(
     port: u16,
     config: &AppConfig,
     handler: ClientHandler,
+    rejection: SharedHostKeyRejection,
 ) -> Result<client::Handle<ClientHandler>> {
     let client_config = client::Config {
         keepalive_interval: Some(config.ssh.keepalive_interval),
         inactivity_timeout: config.ssh.inactivity_timeout,
         ..Default::default()
     };
-    let handle = timeout(
+    let connect = timeout(
         config.ssh.connect_timeout,
         client::connect(Arc::new(client_config), (host, port), handler),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out opening SSH connection to {host}:{port}"))??;
-    Ok(handle)
+    );
+    match connect.await {
+        Err(_) => anyhow::bail!("timed out opening SSH connection to {host}:{port}"),
+        Ok(Err(error)) => match rejection.lock().expect("host key mutex poisoned").take() {
+            Some(rejection) => Err(anyhow::Error::new(rejection)),
+            None => Err(error.into()),
+        },
+        Ok(Ok(handle)) => Ok(handle),
+    }
 }
 
 async fn authenticate_with_key(

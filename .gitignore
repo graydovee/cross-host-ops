@@ -14,3 +14,6 @@ server.toml
 # TCP control-channel lock file (daemon runtime artifact, not config).
 xhod.tcp
 .DS_Store
+
+# Local cross-build output (docker musl builds for server deploys)
+.build-musl-out/
