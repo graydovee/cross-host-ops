@@ -177,6 +177,7 @@ proptest! {
             term_rows: rows,
             shell: String::new(),
             no_shell: false,
+            shell_command: false,
         };
 
         // Wrap in ExecuteRequest

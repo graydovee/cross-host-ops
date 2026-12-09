@@ -65,12 +65,13 @@ proptest! {
     fn prop_shell_wrap_format_invariant(
         argv in arb_argv(),
         shell in arb_shell(),
+        interactive in proptest::bool::ANY,
     ) {
-        let result = build_final_command(&argv, shell);
+        let result = build_final_command(&argv, shell, false, interactive);
 
-        // Determine expected prefix based on shell name
+        // Determine expected prefix based on shell name and interactive flag
         let expected_prefix = match shell {
-            "bash" | "zsh" => format!("{} -ic '", shell),
+            "bash" | "zsh" if interactive => format!("{} -ic '", shell),
             _ => format!("{} -c '", shell),
         };
 

@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{BufRead, Write};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -16,21 +16,23 @@ pub(crate) fn prompt_for_confirmation(reason: &str, auto_yes: bool) -> Result<bo
         return Ok(true);
     }
     eprintln!("confirmation required: {}", reason);
-    eprint!("Continue? [y/N] ");
-    io::stderr().flush()?;
+    let mut tty = open_controlling_terminal_pair()?;
+    write!(tty.write, "Continue? [y/N] ")?;
+    tty.write.flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    std::io::BufReader::new(tty.read).read_line(&mut input)?;
     Ok(matches!(input.trim(), "y" | "Y" | "yes" | "YES"))
 }
 
 pub(crate) fn prompt_for_auth_input(message: &str, secret: bool) -> Result<String> {
-    eprint!("{}: ", message);
-    io::stderr().flush()?;
+    let mut tty = open_controlling_terminal_pair()?;
+    write!(tty.write, "{}: ", message)?;
+    tty.write.flush()?;
     if secret {
-        read_secret_line()
+        read_secret_line(&mut tty.read, &mut tty.write)
     } else {
         let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        std::io::BufReader::new(tty.read).read_line(&mut input)?;
         Ok(input.trim_end().to_string())
     }
 }
@@ -42,13 +44,13 @@ pub(crate) fn prompt_for_auth_input(message: &str, secret: bool) -> Result<Strin
 /// a terminal whose line discipline is switched off (interactive mode).
 /// Returns `false` when no controlling terminal is available.
 pub(crate) fn confirm_host_key(message: &str, raw: bool) -> Result<bool> {
-    let mut tty = open_controlling_terminal()?;
+    let mut tty = open_controlling_terminal_pair()?;
     let question = format!("{message}\r\nTrust this host key? [y/N] ");
     if raw {
         use std::io::{BufReader, Read, Write};
-        write!(tty, "{question}")?;
-        tty.flush()?;
-        let mut tty_reader = BufReader::new(tty.try_clone()?);
+        write!(tty.write, "{question}")?;
+        tty.write.flush()?;
+        let mut tty_reader = BufReader::new(tty.read);
         let mut line = String::new();
         let mut buf = [0u8; 1];
         loop {
@@ -58,65 +60,76 @@ pub(crate) fn confirm_host_key(message: &str, raw: bool) -> Result<bool> {
             }
             match buf[0] {
                 b'\n' | b'\r' => {
-                    write!(tty, "\r\n")?;
+                    write!(tty.write, "\r\n")?;
                     break;
                 }
                 3 => {
                     // Ctrl+C: refuse, mirroring an empty answer.
-                    write!(tty, "^C\r\n")?;
+                    write!(tty.write, "^C\r\n")?;
                     break;
                 }
                 127 | 8 => {
                     if line.pop().is_some() {
-                        write!(tty, "\x08 \x08")?;
+                        write!(tty.write, "\x08 \x08")?;
                     }
                 }
                 byte if byte.is_ascii_graphic() || byte == b' ' => {
                     line.push(byte as char);
-                    write!(tty, "{}", byte as char)?;
+                    write!(tty.write, "{}", byte as char)?;
                 }
                 _ => {}
             }
         }
-        tty.flush()?;
+        tty.write.flush()?;
         Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
     } else {
         use std::io::BufRead;
-        write!(tty, "{question}")?;
-        tty.flush()?;
+        write!(tty.write, "{question}")?;
+        tty.write.flush()?;
         let mut line = String::new();
-        std::io::BufReader::new(tty).read_line(&mut line)?;
+        std::io::BufReader::new(tty.read).read_line(&mut line)?;
         Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
     }
 }
 
+struct ControllingTerminal {
+    read: std::fs::File,
+    write: std::fs::File,
+}
+
 #[cfg(unix)]
-fn open_controlling_terminal() -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+fn open_controlling_terminal_pair() -> Result<ControllingTerminal> {
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| anyhow!("no controlling terminal: {e}"))
+        .map_err(|e| anyhow!("no controlling terminal: {e}"))?;
+    let write = file.try_clone()?;
+    Ok(ControllingTerminal { read: file, write })
 }
 
 #[cfg(windows)]
-fn open_controlling_terminal() -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+fn open_controlling_terminal_pair() -> Result<ControllingTerminal> {
+    let read = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
         .open("CONIN$")
-        .map_err(|e| anyhow!("no console available: {e}"))
+        .map_err(|e| anyhow!("no console input available: {e}"))?;
+    let write = std::fs::OpenOptions::new()
+        .write(true)
+        .open("CONOUT$")
+        .map_err(|e| anyhow!("no console output available: {e}"))?;
+    Ok(ControllingTerminal { read, write })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_controlling_terminal() -> Result<std::fs::File> {
+fn open_controlling_terminal_pair() -> Result<ControllingTerminal> {
     anyhow::bail!("no controlling terminal")
 }
 
 #[cfg(unix)]
-fn read_secret_line() -> Result<String> {
-    let stdin = io::stdin();
-    let fd = stdin.as_raw_fd();
+fn read_secret_line(read: &mut std::fs::File, write: &mut std::fs::File) -> Result<String> {
+    use std::io::BufRead;
+    let fd = read.as_raw_fd();
     let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
     unsafe {
         if libc::tcgetattr(fd, term.as_mut_ptr()) != 0 {
@@ -129,9 +142,9 @@ fn read_secret_line() -> Result<String> {
             return Err(anyhow!("failed to disable terminal echo"));
         }
         let mut input = String::new();
-        let read_result = io::stdin().read_line(&mut input);
+        let read_result = std::io::BufReader::new(read).read_line(&mut input);
         let restore_result = libc::tcsetattr(fd, libc::TCSANOW, &original);
-        eprintln!();
+        let _ = writeln!(write);
         if restore_result != 0 {
             return Err(anyhow!("failed to restore terminal echo"));
         }
@@ -141,14 +154,10 @@ fn read_secret_line() -> Result<String> {
 }
 
 /// Windows fallback for secret input: terminal echo is not masked.
-///
-/// The Win32 Console API path (GetConsoleMode/SetConsoleMode toggling
-/// ENABLE_ECHO_INPUT) lands alongside the full raw-mode implementation. For
-/// now the secret is read plainly; users who need echo suppression can pipe
-/// the value in or set it via the secret vault.
 #[cfg(not(unix))]
-fn read_secret_line() -> Result<String> {
+fn read_secret_line(read: &mut std::fs::File, _write: &mut std::fs::File) -> Result<String> {
+    use std::io::BufRead;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    std::io::BufReader::new(read).read_line(&mut input)?;
     Ok(input.trim_end().to_string())
 }

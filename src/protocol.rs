@@ -22,6 +22,7 @@ pub struct ExecRequest {
     pub term_rows: u32,
     pub shell: String,
     pub no_shell: bool,
+    pub shell_command: bool,
 }
 
 impl From<FlagIntent> for rpc::FlagIntent {
@@ -377,6 +378,7 @@ pub enum ServerEvent {
     ExitStatus {
         code: i32,
     },
+    Started,
     Info {
         message: String,
     },
@@ -437,6 +439,7 @@ pub fn server_event_to_rpc(event: ServerEvent) -> rpc::ExecuteResponse {
         ServerEvent::Stdout { data } => Event::Stdout(rpc::OutputChunk { data }),
         ServerEvent::Stderr { data } => Event::Stderr(rpc::OutputChunk { data }),
         ServerEvent::ExitStatus { code } => Event::ExitStatus(rpc::ExitStatus { code }),
+        ServerEvent::Started => Event::Started(rpc::Started {}),
         ServerEvent::Info { message } => Event::Info(rpc::InfoResponse { message }),
         ServerEvent::Error { message } => Event::Error(error_response_value(message)),
     };

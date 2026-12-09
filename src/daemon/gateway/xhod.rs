@@ -29,7 +29,6 @@ use crate::daemon::connection_manager::{ManagedSingleton, SingletonLease};
 use crate::daemon::rpc::prefix_source;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::tunnel::TunneledSession;
-use crate::daemon::shell::build_remote_command;
 use crate::daemon::ssh_server::remote_subsystem_name;
 use crate::protocol::{self, ServerListRow, rpc};
 use crate::types::ServerListSource;
@@ -420,25 +419,51 @@ impl Gateway for XhodGateway {
         argv: &[String],
         shell: &str,
         no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        shell_command: bool,
+        allocate_pty: bool,
+    ) -> Result<
+        (
+            Box<dyn TargetSession>,
+            crate::daemon::shell::SessionExecSpec,
+        ),
+        GatewayError,
+    > {
         // The remote xhod builds the final command for its own end target via
-        // the OpenSession tunnel, so we send raw (quoted) argv and let the next
-        // hop resolve the shell.
+        // the OpenSession tunnel, so we forward raw argv + shell_command +
+        // allocate_pty and let the next hop resolve the shell.
         let client = self.client().await?;
-        let command = build_remote_command(argv);
+        let command =
+            crate::daemon::shell::build_final_command(argv, "", shell_command, allocate_pty);
         let session = Box::new(TunneledSession::new_with_exec(
             client,
             target.to_string(),
             argv.to_vec(),
             shell.to_string(),
             no_shell,
+            shell_command,
+            allocate_pty,
         )) as Box<dyn TargetSession>;
-        Ok((session, command))
+        Ok((
+            session,
+            crate::daemon::shell::SessionExecSpec::Command(command),
+        ))
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
         let client = self.client().await?;
         Ok(Box::new(TunneledSession::new(client, target.to_string())) as Box<dyn TargetSession>)
+    }
+
+    fn host_key_trust_targets(
+        &self,
+        end_target: &str,
+        input_target: &str,
+    ) -> Vec<(String, String)> {
+        let mut targets = vec![("_self".to_string(), self.gateway_name.clone())];
+        if end_target != "_self" {
+            targets.push((end_target.to_string(), input_target.to_string()));
+        }
+        targets
     }
 
     async fn list_servers(&self) -> Result<Vec<ServerListRow>, GatewayError> {

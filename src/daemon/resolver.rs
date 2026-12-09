@@ -158,21 +158,20 @@ impl<'a> Resolver<'a> {
             match self.resolve_bare_from_merged_view(input) {
                 Ok(Some(result)) => return Ok(result),
                 Ok(None) => {
-                    // Not found in merged view, fall through to legacy path.
+                    // Not matched by alias in merged view; fall through to
+                    // local server.toml host/IP and derived-IP matching.
                 }
                 Err(e) => return Err(e),
             }
-        } else {
-            // No merged view: fall back to local server config only.
-            self.append_server_config_routes(&mut candidates, input);
+        }
 
-            // If we found server-config matches, return them without fallback.
-            if !candidates.is_empty() {
-                return Ok(ResolveResult {
-                    routes: candidates,
-                    warning: None,
-                });
-            }
+        // Fall back to local server config (alias, host/IP, derived IP).
+        self.append_server_config_routes(&mut candidates, input);
+        if !candidates.is_empty() {
+            return Ok(ResolveResult {
+                routes: candidates,
+                warning: None,
+            });
         }
 
         // Fall through to `ssh.fallback`-driven candidates (legacy path).
@@ -362,13 +361,14 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Look up a server in the local `ServerConfigFile` by host field.
+    /// Look up a server in the local `ServerConfigFile` by host field (deterministic order).
     fn lookup_local_server_by_host(&self, host: &str) -> Option<Route> {
         let (alias, server) = self
             .server_config
             .servers
             .iter()
-            .find(|(_, s)| s.host == host)?;
+            .filter(|(_, s)| s.host == host)
+            .min_by(|(a, _), (b, _)| a.cmp(b))?;
         let entry = resolve_server_entry(alias, server, &self.server_config.defaults, None).ok()?;
         Some(Route {
             gateway_name: "local".to_string(),
@@ -477,6 +477,11 @@ fn route_from_source(source: &ServerListSource, alias: &str) -> Result<Route> {
 /// Returns `None` if there is no colon, if either part is empty, or if the
 /// part after the first colon is purely numeric (port-like, e.g. "host:22").
 fn parse_explicit_qualified(input: &str) -> Option<(&str, &str)> {
+    // Bare IPv6 literals (e.g. `2001:db8:85a3::1`) are not gateway-qualified.
+    if input.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+
     // Split on the first colon only.
     let colon_pos = input.find(':')?;
     let gateway_name = &input[..colon_pos];
@@ -507,10 +512,11 @@ pub fn derive_target_ip(input: &str) -> String {
     let parts = input.split('-').collect::<Vec<_>>();
     if parts.len() >= 4 {
         let tail = &parts[parts.len() - 4..];
-        if tail
-            .iter()
-            .all(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
-        {
+        if tail.iter().all(|segment| {
+            !segment.is_empty()
+                && segment.chars().all(|ch| ch.is_ascii_digit())
+                && segment.parse::<u8>().is_ok()
+        }) {
             return tail.join(".");
         }
     }

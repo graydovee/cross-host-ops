@@ -1,15 +1,75 @@
 // Shell command construction utilities.
 //
-// Backend-agnostic helpers for quoting argv and wrapping commands in a shell.
-// Used by every gateway that builds a command string to run on a target
-// (direct, localhost, xhod, jumpserver). Contains no transport logic.
+// Backend-agnostic helpers for quoting argv, wrapping commands in a shell,
+// and constructing `SessionExecSpec` for each gateway.
+
+/// How an execution request was supplied by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecCommand {
+    /// Explicit argument vector (e.g. `xho exec host -- ls -la`).
+    Argv(Vec<String>),
+    /// Raw shell command string (e.g. `xho exec host "echo hi && ls"`).
+    Shell(String),
+}
+
+impl ExecCommand {
+    /// Reconstruct from wire `(argv, shell_command)` fields.
+    pub fn from_wire(argv: &[String], shell_command: bool) -> Self {
+        if shell_command && argv.len() == 1 {
+            Self::Shell(argv[0].clone())
+        } else {
+            Self::Argv(argv.to_vec())
+        }
+    }
+}
+
+/// Terminal-backend execution specification produced by `Gateway::open_exec_session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionExecSpec {
+    /// Command string sent to SSH exec or Jumpserver PTY.
+    Command(String),
+    /// Execute argv directly without spawning an intermediate shell (Localhost).
+    DirectArgv(Vec<String>),
+    /// Execute a command string with a specific shell binary (Localhost).
+    ShellArgv {
+        shell: String,
+        flag: String,
+        command: String,
+    },
+}
+
+impl SessionExecSpec {
+    /// Render a human-readable command string for review/audit/logging.
+    pub fn display_command(&self) -> String {
+        match self {
+            Self::Command(cmd) => cmd.clone(),
+            Self::DirectArgv(argv) => build_remote_command(argv),
+            Self::ShellArgv {
+                shell,
+                flag,
+                command,
+            } => format!("{shell} {flag} {}", shell_quote(command)),
+        }
+    }
+}
 
 /// Shell-quote a single argument using single-quote wrapping.
 /// Empty strings produce `''`. Internal single-quotes are escaped via `'\''`.
-///
-/// Forwards to [`crate::filepath::quote::shell_quote`].
 pub fn shell_quote(arg: &str) -> String {
-    crate::filepath::quote::shell_quote(arg)
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    let escaped = arg.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+/// Reduce a shell path/name to its basename (split on `/` and `\`).
+/// `/usr/bin/bash` → `bash`; `C:\dir\cmd.exe` → `cmd.exe`; `sh` → `sh`.
+pub fn shell_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
 }
 
 /// Build a remote command string by shell-quoting every argument.
@@ -49,12 +109,18 @@ fn is_safe_shell_command_word(arg: &str) -> bool {
 }
 
 /// Determine the flags for a given shell name.
-/// bash, zsh: use -ic (interactive)
-/// sh, fish, others: use -c only
 ///
-/// Forwards to [`crate::filepath::quote::shell_flags`].
-fn shell_flags(shell_name: &str) -> &'static str {
-    crate::filepath::quote::shell_flags(shell_name)
+/// Only uses `-ic` when `interactive` is true (i.e. a PTY is allocated);
+/// non-PTY invocations always use `-c` (or `/c` / `-Command`) so bash/zsh
+/// never emit `cannot set terminal process group` or `no job control` errors.
+pub fn shell_flags(shell_name: &str, interactive: bool) -> &'static str {
+    let basename = shell_basename(shell_name).to_ascii_lowercase();
+    match basename.as_str() {
+        "cmd.exe" | "cmd" => "/c",
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => "-Command",
+        "bash" | "bash.exe" | "zsh" | "zsh.exe" if interactive => "-ic",
+        _ => "-c",
+    }
 }
 
 /// Wrap a command string in the specified shell invocation.
@@ -63,19 +129,11 @@ fn shell_flags(shell_name: &str) -> &'static str {
 /// Only the shell *basename* is embedded in the wrapped command (e.g. `bash`,
 /// not `C:\Program Files\Git\bin\bash.exe`), so the inner shell is resolved via
 /// PATH and the embedded path can't break on backslashes/spaces.
-pub fn wrap_in_shell(inner_cmd: &str, shell_name: &str) -> String {
+pub fn wrap_in_shell(inner_cmd: &str, shell_name: &str, interactive: bool) -> String {
     let escaped = inner_cmd.replace('\'', "'\\''");
     let basename = safe_shell_name(shell_name).unwrap_or_else(|| "sh".to_string());
-    let flags = shell_flags(&basename);
+    let flags = shell_flags(&basename, interactive);
     format!("{basename} {flags} '{escaped}'")
-}
-
-/// Reduce a shell path to its basename for embedding in a wrapped command.
-/// `/usr/bin/bash` → `bash`; `C:\dir\cmd.exe` → `cmd.exe`; `sh` → `sh`.
-///
-/// Forwards to [`crate::filepath::quote::shell_basename`].
-fn shell_basename(shell_name: &str) -> &str {
-    crate::filepath::quote::shell_basename(shell_name)
 }
 
 fn is_safe_shell_basename(name: &str) -> bool {
@@ -99,20 +157,40 @@ pub fn safe_shell_name(shell_name: &str) -> Option<String> {
     is_safe_shell_basename(basename).then(|| basename.to_string())
 }
 
-/// Build the final remote command, optionally wrapping in a shell.
-/// If shell is empty, no wrapping is applied.
-pub fn build_final_command(argv: &[String], shell: &str) -> String {
-    let inner = build_remote_command(argv);
-    if shell.is_empty() {
-        inner
-    } else {
-        // When wrapping in a shell, leave the first word (command name)
-        // unquoted only when it is a safe command word, so that shell aliases
-        // can expand. Any other argv[0] is quoted to preserve argv word
-        // boundaries: quoting it raw would let the shell re-interpret spaces
-        // and metacharacters as code.
-        let shell_inner = build_interactive_shell_command(argv);
-        wrap_in_shell(&shell_inner, shell)
+/// Build the final remote command for SSH-based gateways and review display.
+///
+/// - When `shell_command` is true (`xho exec host "cmd"`), an empty `shell`
+///   returns the raw command string verbatim so sshd's login shell runs it
+///   once without double-wrapping; a non-empty `shell` wraps it once.
+/// - When `shell_command` is false (`xho exec host -- cmd args`), an empty
+///   `shell` quotes argv cleanly; a non-empty `shell` wraps it once (using
+///   `-ic` only when `interactive` is true).
+pub fn build_final_command(
+    argv: &[String],
+    shell: &str,
+    shell_command: bool,
+    interactive: bool,
+) -> String {
+    match ExecCommand::from_wire(argv, shell_command) {
+        ExecCommand::Shell(raw) => {
+            if shell.is_empty() {
+                raw
+            } else {
+                wrap_in_shell(&raw, shell, interactive)
+            }
+        }
+        ExecCommand::Argv(args) => {
+            if shell.is_empty() {
+                build_remote_command(&args)
+            } else {
+                let shell_inner = if interactive {
+                    build_interactive_shell_command(&args)
+                } else {
+                    build_remote_command(&args)
+                };
+                wrap_in_shell(&shell_inner, shell, interactive)
+            }
+        }
     }
 }
 
@@ -160,17 +238,15 @@ mod tests {
 
     #[test]
     fn wrap_in_shell_uses_only_basename() {
-        // A Windows absolute path with spaces/backslashes must reduce to its
-        // basename so the embedded command stays parseable.
         assert_eq!(
-            wrap_in_shell("echo hi", r"C:\Program Files\Git\bin\bash.exe"),
+            wrap_in_shell("echo hi", r"C:\Program Files\Git\bin\bash.exe", true),
             "bash.exe -ic 'echo hi'"
         );
         assert_eq!(
-            wrap_in_shell("echo hi", "/usr/bin/bash"),
-            "bash -ic 'echo hi'"
+            wrap_in_shell("echo hi", "/usr/bin/bash", false),
+            "bash -c 'echo hi'"
         );
-        assert_eq!(wrap_in_shell("echo hi", "sh"), "sh -c 'echo hi'");
+        assert_eq!(wrap_in_shell("echo hi", "sh", false), "sh -c 'echo hi'");
     }
 
     #[test]
@@ -187,64 +263,79 @@ mod tests {
     }
 
     #[test]
-    fn shell_flags_returns_ic_for_bash_zsh() {
-        assert_eq!(shell_flags("bash"), "-ic");
-        assert_eq!(shell_flags("zsh"), "-ic");
-    }
-
-    #[test]
-    fn shell_flags_returns_c_for_others() {
-        assert_eq!(shell_flags("sh"), "-c");
-        assert_eq!(shell_flags("fish"), "-c");
-        assert_eq!(shell_flags("ksh"), "-c");
-        assert_eq!(shell_flags("unknown"), "-c");
+    fn shell_flags_respects_interactive_flag() {
+        assert_eq!(shell_flags("bash", true), "-ic");
+        assert_eq!(shell_flags("zsh", true), "-ic");
+        assert_eq!(shell_flags("bash", false), "-c");
+        assert_eq!(shell_flags("zsh", false), "-c");
+        assert_eq!(shell_flags("sh", true), "-c");
+        assert_eq!(shell_flags("fish", false), "-c");
+        assert_eq!(shell_flags("cmd.exe", false), "/c");
+        assert_eq!(shell_flags("powershell.exe", false), "-Command");
     }
 
     #[test]
     fn wrap_in_shell_basic() {
-        assert_eq!(wrap_in_shell("echo hello", "bash"), "bash -ic 'echo hello'");
-        assert_eq!(wrap_in_shell("echo hello", "zsh"), "zsh -ic 'echo hello'");
-        assert_eq!(wrap_in_shell("echo hello", "sh"), "sh -c 'echo hello'");
-        assert_eq!(wrap_in_shell("echo hello", "fish"), "fish -c 'echo hello'");
+        assert_eq!(
+            wrap_in_shell("echo hello", "bash", true),
+            "bash -ic 'echo hello'"
+        );
+        assert_eq!(
+            wrap_in_shell("echo hello", "bash", false),
+            "bash -c 'echo hello'"
+        );
+        assert_eq!(
+            wrap_in_shell("echo hello", "zsh", false),
+            "zsh -c 'echo hello'"
+        );
+        assert_eq!(
+            wrap_in_shell("echo hello", "sh", false),
+            "sh -c 'echo hello'"
+        );
     }
 
     #[test]
     fn wrap_in_shell_escapes_single_quotes() {
         assert_eq!(
-            wrap_in_shell("echo 'hi'", "bash"),
-            "bash -ic 'echo '\\''hi'\\'''",
+            wrap_in_shell("echo 'hi'", "bash", false),
+            "bash -c 'echo '\\''hi'\\'''",
         );
     }
 
     #[test]
-    fn wrap_in_shell_empty_command() {
-        assert_eq!(wrap_in_shell("", "bash"), "bash -ic ''");
+    fn build_final_command_with_shell_and_interactive() {
+        let argv = vec!["ls".to_string(), "-la".to_string()];
+        assert_eq!(
+            build_final_command(&argv, "bash", false, true),
+            r#"bash -ic 'ls '\''-la'\'''"#
+        );
+        assert_eq!(
+            build_final_command(&argv, "bash", false, false),
+            r#"bash -c ''\''ls'\'' '\''-la'\'''"#
+        );
     }
 
     #[test]
-    fn build_final_command_with_shell() {
-        let argv = vec!["ls".to_string(), "-la".to_string()];
-        let result = build_final_command(&argv, "bash");
-        let expected = r#"bash -ic 'ls '\''-la'\'''"#;
-        assert_eq!(result, expected);
-
-        let argv2 = vec!["ls".to_string()];
-        let result2 = build_final_command(&argv2, "bash");
-        assert_eq!(result2, "bash -ic 'ls'");
+    fn build_final_command_shell_string_mode_avoids_double_wrapping() {
+        let argv = vec!["echo $HOME && ls".to_string()];
+        assert_eq!(
+            build_final_command(&argv, "", true, false),
+            "echo $HOME && ls"
+        );
+        assert_eq!(
+            build_final_command(&argv, "bash", true, false),
+            "bash -c 'echo $HOME && ls'"
+        );
     }
 
     #[test]
     fn build_final_command_quotes_unsafe_argv0() {
-        // argv[0] containing spaces or metacharacters must be quoted so the
-        // wrapping shell cannot re-interpret it as code. The inner opening
-        // quote of shell_quote appears escaped as '\'' right after the
-        // wrapper's own opening quote.
         let argv = vec!["my cmd".to_string(), "-la".to_string()];
-        let result = build_final_command(&argv, "bash");
+        let result = build_final_command(&argv, "bash", false, true);
         assert_eq!(result, r#"bash -ic ''\''my cmd'\'' '\''-la'\'''"#);
 
         let argv2 = vec!["foo;bar".to_string()];
-        let result2 = build_final_command(&argv2, "bash");
+        let result2 = build_final_command(&argv2, "bash", false, true);
         assert_eq!(result2, r#"bash -ic ''\''foo;bar'\'''"#);
     }
 
@@ -266,7 +357,7 @@ mod tests {
     #[test]
     fn build_final_command_without_shell() {
         let argv = vec!["echo".to_string(), "hello".to_string()];
-        let result = build_final_command(&argv, "");
+        let result = build_final_command(&argv, "", false, false);
         assert_eq!(result, build_remote_command(&argv));
     }
 
@@ -320,6 +411,6 @@ mod tests {
             resolve_shell(Some("sh;touch /tmp/pwned"), false, None, "bash"),
             None
         );
-        assert_eq!(wrap_in_shell("id", "sh;echo injected"), "sh -c 'id'");
+        assert_eq!(wrap_in_shell("id", "sh;echo injected", false), "sh -c 'id'");
     }
 }

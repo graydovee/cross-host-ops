@@ -44,6 +44,7 @@ struct PtyParams {
     term: String,
     cols: u32,
     rows: u32,
+    modes: Vec<(Pty, u32)>,
 }
 
 /// Messages forwarded from SSH callbacks to a channel's bridge task.
@@ -159,6 +160,8 @@ fn spawn_bridge(
             _ = run_bridge(&state, &user, &channel, &mut rx, entry.options, start, caller) => {},
         }
     });
+    // Prune finished bridges from prior multiplexed channels before inserting.
+    bridges.retain(|_, b| !b.task.is_finished());
     bridges.insert(channel_id, Bridge { tx, task });
 }
 
@@ -169,12 +172,24 @@ struct PreparedSession {
     gateway_kind: Option<GatewayKind>,
 }
 
+#[derive(Debug)]
+struct ProxyDeniedError(String);
+
+impl std::fmt::Display for ProxyDeniedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProxyDeniedError {}
+
 async fn prepare_session(
     state: &DaemonState,
     user: &str,
     pty: &Option<PtyParams>,
     env: &[(String, String)],
     start: &SessionStart,
+    caller: &crate::oversight::Caller,
 ) -> Result<PreparedSession> {
     let resolved = super::resolve_target_with_merged_view(state, user)
         .await
@@ -189,6 +204,61 @@ async fn prepare_session(
         .await
         .map(|g| g.kind());
 
+    // Oversight review MUST run BEFORE opening or executing anything on the target.
+    let command_or_name: String = match start {
+        SessionStart::Exec(cmd) => cmd.clone(),
+        SessionStart::Shell => "(interactive)".to_string(),
+        SessionStart::Subsystem(name) => name.clone(),
+    };
+    let review_kind = match start {
+        SessionStart::Exec(_) => crate::oversight::SessionKind::Exec,
+        SessionStart::Shell => crate::oversight::SessionKind::Shell,
+        SessionStart::Subsystem(_) => crate::oversight::SessionKind::Subsystem,
+    };
+    let review_detail = crate::oversight::OperationDetail::SessionOp {
+        session_kind: review_kind,
+        command_or_name: &command_or_name,
+    };
+    let review_config = state.config.read().await.clone();
+    match state
+        .oversight
+        .review(
+            &review_config,
+            &crate::oversight::Operation {
+                kind: crate::oversight::OperationKind::Proxy,
+                route: &route,
+                gateway_kind,
+                caller,
+                detail: review_detail,
+                execution_id: None,
+                timeout_ms: None,
+            },
+        )
+        .await
+    {
+        crate::oversight::ReviewOutcome::Decision(decision)
+            if matches!(
+                decision.action,
+                crate::config::ReviewAction::Deny | crate::config::ReviewAction::Confirm
+            ) =>
+        {
+            let reason = if matches!(decision.action, crate::config::ReviewAction::Confirm) {
+                format!("proxy operation requires confirmation: {}", decision.reason)
+            } else {
+                format!("proxy operation denied: {}", decision.reason)
+            };
+            return Err(anyhow::Error::new(ProxyDeniedError(reason)));
+        }
+        crate::oversight::ReviewOutcome::Failed(error)
+            if review_config.review.failure_action == crate::config::ReviewAction::Deny =>
+        {
+            return Err(anyhow::Error::new(ProxyDeniedError(format!(
+                "review failed: {error}"
+            ))));
+        }
+        _ => {}
+    }
+
     // Host-key trust ([ssh] host_key_policy = "ask"): proxy sessions have no
     // interactive channel — unknown keys are refused with the
     // `xho host trust` hint.
@@ -202,7 +272,7 @@ async fn prepare_session(
     let (writer, events) = sess.split();
     if let Some(pty) = pty {
         writer
-            .request_pty(&pty.term, pty.cols, pty.rows, &[])
+            .request_pty(&pty.term, pty.cols, pty.rows, &pty.modes)
             .await
             .context("failed to request PTY")?;
     }
@@ -275,31 +345,44 @@ async fn run_bridge(
     caller: crate::oversight::Caller,
 ) {
     let timeout = state.config.read().await.ssh.connect_timeout;
-    let setup = prepare_session(state, user, &options.pty, &options.env, &start);
+    let setup = prepare_session(state, user, &options.pty, &options.env, &start, &caller);
     let (prepared, buffered) = match await_setup(setup, rx, options.pty.is_some(), timeout).await {
         Ok(ready) => ready,
         Err(SetupError::Disconnected) => return,
         Err(error) => {
-            let (code, reason) = match error {
+            let (code, is_denied, reason) = match error {
                 SetupError::Failed(e) => {
-                    let reason = format!("{e:#}");
-                    // Host-key refusals surface as 126 (cannot execute),
-                    // matching the CLI's exit-code taxonomy.
-                    (
-                        if reason.contains("[host key]") {
-                            126
-                        } else {
-                            255
-                        },
-                        reason,
-                    )
+                    if let Some(denied) = e.downcast_ref::<ProxyDeniedError>() {
+                        (126, true, denied.0.clone())
+                    } else {
+                        let reason = format!("{e:#}");
+                        // Host-key refusals surface as 126 (cannot execute),
+                        // matching the CLI's exit-code taxonomy.
+                        (
+                            if reason.contains("[host key]") {
+                                126
+                            } else {
+                                255
+                            },
+                            false,
+                            reason,
+                        )
+                    }
                 }
-                SetupError::Timeout => (124, format!("session setup timed out after {timeout:?}")),
-                SetupError::Cancelled => (130, "session setup cancelled".to_string()),
+                SetupError::Timeout => (
+                    124,
+                    false,
+                    format!("session setup timed out after {timeout:?}"),
+                ),
+                SetupError::Cancelled => (130, false, "session setup cancelled".to_string()),
                 SetupError::Disconnected => unreachable!(),
             };
             warn!(target = %user, error = %reason, "proxy: session setup failed");
-            let message = format!("xhod: target '{user}': {reason}\r\n");
+            let message = if is_denied {
+                format!("xhod: {reason}\r\n")
+            } else {
+                format!("xhod: target '{user}': {reason}\r\n")
+            };
             let _ = channel.extended_data(1, Cursor::new(message)).await;
             let _ = channel.exit_status(code).await;
             close_channel(channel).await;
@@ -317,62 +400,6 @@ async fn run_bridge(
         SessionStart::Shell => ("shell", "(interactive)".to_string()),
         SessionStart::Subsystem(name) => ("subsystem", name.clone()),
     };
-    let review_kind = match &start {
-        SessionStart::Exec(_) => crate::oversight::SessionKind::Exec,
-        SessionStart::Shell => crate::oversight::SessionKind::Shell,
-        SessionStart::Subsystem(_) => crate::oversight::SessionKind::Subsystem,
-    };
-    let review_detail = crate::oversight::OperationDetail::SessionOp {
-        session_kind: review_kind,
-        command_or_name: &command_or_name,
-    };
-    let review_config = state.config.read().await.clone();
-    match state
-        .oversight
-        .review(
-            &review_config,
-            &crate::oversight::Operation {
-                kind: crate::oversight::OperationKind::Proxy,
-                route: &route,
-                gateway_kind,
-                caller: &caller,
-                detail: review_detail,
-                execution_id: None,
-                timeout_ms: None,
-            },
-        )
-        .await
-    {
-        crate::oversight::ReviewOutcome::Decision(decision)
-            if matches!(
-                decision.action,
-                crate::config::ReviewAction::Deny | crate::config::ReviewAction::Confirm
-            ) =>
-        {
-            let reason = if matches!(decision.action, crate::config::ReviewAction::Confirm) {
-                format!("proxy operation requires confirmation: {}", decision.reason)
-            } else {
-                format!("proxy operation denied: {}", decision.reason)
-            };
-            let _ = channel
-                .extended_data(1, Cursor::new(format!("xhod: {reason}\r\n")))
-                .await;
-            let _ = channel.exit_status(126).await;
-            close_channel(channel).await;
-            return;
-        }
-        crate::oversight::ReviewOutcome::Failed(error)
-            if review_config.review.failure_action == crate::config::ReviewAction::Deny =>
-        {
-            let _ = channel
-                .extended_data(1, Cursor::new(format!("xhod: review failed: {error}\r\n")))
-                .await;
-            let _ = channel.exit_status(126).await;
-            close_channel(channel).await;
-            return;
-        }
-        _ => {}
-    }
     let mut started_event = crate::oversight::AuditEvent::new(
         caller.source,
         crate::oversight::OperationKind::Proxy.as_str(),
@@ -393,8 +420,24 @@ async fn run_bridge(
     }
     crate::oversight::audit::record(&started_event);
 
+    let record_completed = |code: Option<i32>| {
+        let mut ev = crate::oversight::AuditEvent::new(
+            caller.source,
+            crate::oversight::OperationKind::Proxy.as_str(),
+            "completed",
+        );
+        ev.target_input = Some(user.to_string());
+        ev.gateway = Some(route.gateway_name.clone());
+        ev.end_target = Some(route.end_target.clone());
+        ev.gateway_kind = gateway_kind.map(|k| k.to_string());
+        ev.session_kind = Some(session_kind.to_string());
+        ev.exit_code = code;
+        crate::oversight::audit::record(&ev);
+    };
+
     // Independent futures keep flow control in one direction from blocking
-    // the other. Completing either future drops the other and its resources.
+    // the other. If uplink finishes first (client closed stdin), downlink keeps
+    // draining until the remote exits so trailing stdout/ExitStatus is never dropped.
     let uplink = async {
         for msg in buffered {
             forward_to_session(&writer, msg).await?;
@@ -405,32 +448,27 @@ async fn run_bridge(
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
+        let mut exit_recorded = false;
         while let Some(ev) = events.next().await {
             match ev {
                 SessionEvent::Stdout(d) => channel.data(Cursor::new(d)).await?,
                 SessionEvent::Stderr(d) => channel.extended_data(1, Cursor::new(d)).await?,
                 SessionEvent::ExitStatus(c) => {
-                    let mut ev = crate::oversight::AuditEvent::new(
-                        caller.source,
-                        crate::oversight::OperationKind::Proxy.as_str(),
-                        "completed",
-                    );
-                    ev.target_input = Some(user.to_string());
-                    ev.gateway = Some(route.gateway_name.clone());
-                    ev.end_target = Some(route.end_target.clone());
-                    ev.gateway_kind = gateway_kind.map(|k| k.to_string());
-                    ev.session_kind = Some(session_kind.to_string());
-                    ev.exit_code = Some(c);
-                    crate::oversight::audit::record(&ev);
+                    record_completed(Some(c));
+                    exit_recorded = true;
                     channel.exit_status(c as u32).await?;
                     break;
                 }
-                SessionEvent::ExitSignal(_) => {
+                SessionEvent::ExitSignal(_sig) => {
+                    record_completed(Some(255));
+                    exit_recorded = true;
                     channel.exit_status(255).await?;
                     break;
                 }
-                SessionEvent::Eof => break,
+                SessionEvent::Eof => continue,
                 SessionEvent::HostKeyRejected { message } => {
+                    record_completed(Some(126));
+                    exit_recorded = true;
                     channel
                         .extended_data(1, Cursor::new(format!("{message}\r\n")))
                         .await?;
@@ -439,11 +477,26 @@ async fn run_bridge(
                 }
             }
         }
+        if !exit_recorded {
+            record_completed(None);
+        }
         Ok::<_, anyhow::Error>(())
     };
-    let result = tokio::select! {
-        result = uplink => result,
-        result = downlink => result,
+    tokio::pin!(uplink);
+    tokio::pin!(downlink);
+    let mut uplink_done = false;
+    let result = loop {
+        tokio::select! {
+            res = &mut uplink, if !uplink_done => {
+                uplink_done = true;
+                if let Err(e) = res {
+                    // Uplink failed (e.g. target closed stdin early); keep draining
+                    // downlink so buffered output and exit status still reach the client.
+                    tracing::debug!(target = %user, error = %e, "proxy: uplink ended");
+                }
+            }
+            res = &mut downlink => break res,
+        }
     };
     if let Err(e) = result {
         warn!(target = %user, error = %e, "proxy: session forwarding failed");
@@ -523,7 +576,7 @@ impl server::Handler for ProxySshHandler {
         row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
-        _modes: &[(Pty, u32)],
+        modes: &[(Pty, u32)],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         if let Some(entry) = self.channels.get_mut(&channel) {
@@ -531,6 +584,7 @@ impl server::Handler for ProxySshHandler {
                 term: term.to_string(),
                 cols: col_width,
                 rows: row_height,
+                modes: modes.to_vec(),
             });
             let _ = session.channel_success(channel);
         } else {

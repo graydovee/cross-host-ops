@@ -87,7 +87,7 @@ impl Default for SshConfig {
             known_hosts_path: "~/.xho/known_hosts".to_string(),
             host_key_policy: HostKeyPolicy::Ask,
             fallback: vec![FallbackEntry::Local],
-            tty: true,
+            tty: false,
             stdin: false,
             auto_tty_detect: true,
             connect_timeout: Duration::from_secs(10),

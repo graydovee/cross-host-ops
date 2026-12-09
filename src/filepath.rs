@@ -557,36 +557,16 @@ pub mod local {
 }
 
 // ---------------------------------------------------------------------------
-// quote: shell quoting + shell-name helpers (deduplicated)
+// quote: legacy re-export shim for shell_quote (canonical home: daemon::shell)
 // ---------------------------------------------------------------------------
 
 pub mod quote {
-    /// Single-quote a string for a POSIX shell. Empty → `''`; internal
-    /// single-quotes escaped via `'\''`.
     pub fn shell_quote(arg: &str) -> String {
-        if arg.is_empty() {
-            return "''".to_string();
-        }
-        let escaped = arg.replace('\'', "'\\''");
-        format!("'{escaped}'")
+        crate::daemon::shell::shell_quote(arg)
     }
 
-    /// Reduce a shell path/name to its basename (split on `/` and `\`).
     pub fn shell_basename(name: &str) -> &str {
-        name.rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name)
-    }
-
-    /// Flags to run a single command in the given shell: bash/zsh → `-ic`,
-    /// others (sh, fish, cmd.exe, …) → `-c`.
-    pub fn shell_flags(shell_name: &str) -> &'static str {
-        let basename = shell_basename(shell_name).to_ascii_lowercase();
-        match basename.as_str() {
-            "bash" | "bash.exe" | "zsh" | "zsh.exe" => "-ic",
-            _ => "-c",
-        }
+        crate::daemon::shell::shell_basename(name)
     }
 }
 
@@ -779,13 +759,9 @@ mod tests {
     }
 
     #[test]
-    fn shell_basename_and_flags() {
+    fn shell_basename_works() {
         assert_eq!(quote::shell_basename("/usr/bin/bash"), "bash");
         assert_eq!(quote::shell_basename(r"C:\dir\cmd.exe"), "cmd.exe");
-        assert_eq!(quote::shell_flags("bash"), "-ic");
-        assert_eq!(quote::shell_flags("bash.exe"), "-ic");
-        assert_eq!(quote::shell_flags("sh"), "-c");
-        assert_eq!(quote::shell_flags("cmd.exe"), "-c");
     }
 
     // --- local ---

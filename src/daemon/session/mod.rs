@@ -24,7 +24,6 @@ pub mod shell_copy;
 pub mod tunnel;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use russh::Pty;
 use tokio::sync::{mpsc, oneshot};
 
@@ -63,6 +62,16 @@ pub(crate) enum SessionCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     Exec {
+        command: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ExecDirect {
+        argv: Vec<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ExecShell {
+        shell: String,
+        flag: String,
         command: String,
         reply: oneshot::Sender<Result<()>>,
     },
@@ -154,6 +163,32 @@ impl SessionWriter {
         .await
     }
 
+    pub async fn exec_spec(&self, spec: &crate::daemon::shell::SessionExecSpec) -> Result<()> {
+        match spec {
+            crate::daemon::shell::SessionExecSpec::Command(cmd) => self.exec(cmd).await,
+            crate::daemon::shell::SessionExecSpec::DirectArgv(argv) => {
+                self.request(|reply| SessionCommand::ExecDirect {
+                    argv: argv.clone(),
+                    reply,
+                })
+                .await
+            }
+            crate::daemon::shell::SessionExecSpec::ShellArgv {
+                shell,
+                flag,
+                command,
+            } => {
+                self.request(|reply| SessionCommand::ExecShell {
+                    shell: shell.clone(),
+                    flag: flag.clone(),
+                    command: command.clone(),
+                    reply,
+                })
+                .await
+            }
+        }
+    }
+
     pub(crate) async fn shell(&self) -> Result<()> {
         self.request(|reply| SessionCommand::Shell { reply }).await
     }
@@ -208,140 +243,13 @@ impl SessionStream {
 
 /// The unified session-channel contract.
 ///
-/// The primary interface is [`TargetSession::split`], which separates the
-/// request (write) half from the event (read) half so streaming callers can
-/// run each direction in its own task — a send that parks on flow control in
-/// one direction never freezes the other. The method family below is the
-/// legacy single-object interface kept for stateful implementations (see
-/// [`AdapterSession`]); every method defaults to `unsupported`.
-#[async_trait]
+/// Consuming a session via [`TargetSession::split`] separates the request
+/// (write) half from the event (read) half so streaming callers run each
+/// direction in its own task — a send that parks on flow control in one
+/// direction never freezes the other.
 pub trait TargetSession: Send {
     /// Consume the session and split it into independent halves.
     fn split(self: Box<Self>) -> (SessionWriter, SessionStream);
-
-    /// Request a pseudo-terminal before exec/shell. `modes` are SSH terminal
-    /// modes (opcode, value). Implementations that do not use PTY modes may
-    /// ignore them.
-    async fn request_pty(
-        &mut self,
-        _term: &str,
-        _cols: u32,
-        _rows: u32,
-        _modes: &[(Pty, u32)],
-    ) -> Result<()> {
-        Err(unsupported("request_pty"))
-    }
-
-    /// Set an environment variable on the upcoming process.
-    async fn set_env(&mut self, _key: &str, _value: &str) -> Result<()> {
-        Err(unsupported("set_env"))
-    }
-
-    /// Execute a command (passed to a remote shell).
-    async fn exec(&mut self, _command: &str) -> Result<()> {
-        Err(unsupported("exec"))
-    }
-
-    /// Request an interactive login shell.
-    async fn shell(&mut self) -> Result<()> {
-        Err(unsupported("shell"))
-    }
-
-    /// Request a subsystem by name (e.g. `"sftp"`).
-    async fn subsystem(&mut self, _name: &str) -> Result<()> {
-        Err(unsupported("subsystem"))
-    }
-
-    /// Notify the peer of a terminal window-size change.
-    async fn window_change(&mut self, _cols: u32, _rows: u32) -> Result<()> {
-        Err(unsupported("window_change"))
-    }
-
-    /// Send a signal (by name, e.g. `"INT"`) to the remote process.
-    async fn signal(&mut self, _signal: &str) -> Result<()> {
-        Err(unsupported("signal"))
-    }
-
-    /// Forward stdin bytes to the remote process.
-    async fn write_stdin(&mut self, _data: &[u8]) -> Result<()> {
-        Err(unsupported("write_stdin"))
-    }
-
-    /// Signal end-of-file on the stdin side.
-    async fn eof(&mut self) -> Result<()> {
-        Err(unsupported("eof"))
-    }
-
-    /// Poll the next event from the session, or `None` when the session has
-    /// ended.
-    async fn next_event(&mut self) -> Option<SessionEvent> {
-        None
-    }
-}
-
-/// Adapt a stateful method-family session (e.g. the jumpserver state machine,
-/// which is not channel-driven) to the split interface. A mediation task owns
-/// the inner session and translates commands into method calls.
-pub(crate) fn adapt_split(inner: Box<dyn TargetSession>) -> (SessionWriter, SessionStream) {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(64);
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SessionEvent>();
-    tokio::spawn(async move {
-        let mut sess = inner;
-        loop {
-            tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
-                    Some(c) => apply_command(&mut *sess, c).await,
-                    None => break,
-                },
-                ev = sess.next_event() => match ev {
-                    Some(e) => {
-                        if ev_tx.send(e).is_err() { break; }
-                    }
-                    None => break,
-                },
-            }
-        }
-    });
-    (SessionWriter { tx: cmd_tx }, SessionStream { rx: ev_rx })
-}
-
-/// Translate a unified command into method calls on a method-family session.
-async fn apply_command(sess: &mut dyn TargetSession, cmd: SessionCommand) {
-    match cmd {
-        SessionCommand::Pty {
-            term,
-            cols,
-            rows,
-            modes,
-            reply,
-        } => {
-            let _ = reply.send(sess.request_pty(&term, cols, rows, &modes).await);
-        }
-        SessionCommand::Env { key, value, reply } => {
-            let _ = reply.send(sess.set_env(&key, &value).await);
-        }
-        SessionCommand::Exec { command, reply } => {
-            let _ = reply.send(sess.exec(&command).await);
-        }
-        SessionCommand::Shell { reply } => {
-            let _ = reply.send(sess.shell().await);
-        }
-        SessionCommand::Subsystem { name, reply } => {
-            let _ = reply.send(sess.subsystem(&name).await);
-        }
-        SessionCommand::Resize { cols, rows } => {
-            let _ = sess.window_change(cols, rows).await;
-        }
-        SessionCommand::Signal { signal } => {
-            let _ = sess.signal(&signal).await;
-        }
-        SessionCommand::Data { bytes } => {
-            let _ = sess.write_stdin(&bytes).await;
-        }
-        SessionCommand::Eof => {
-            let _ = sess.eof().await;
-        }
-    }
 }
 
 /// Build an "unsupported" error for a transport that cannot realize an
@@ -437,16 +345,29 @@ pub async fn open_target_session(
 /// Open a `TargetSession` for the CLI exec path plus the command string to run.
 /// Command construction is kind-aware inside each gateway's `open_exec_session`.
 /// Requires [`Capabilities::EXEC`].
+#[allow(clippy::too_many_arguments)]
 pub async fn open_exec_session(
     state: &DaemonState,
     route: &Route,
     argv: &[String],
     cli_shell: &str,
     no_shell: bool,
-) -> Result<(Box<dyn TargetSession>, String)> {
+    shell_command: bool,
+    allocate_pty: bool,
+) -> Result<(
+    Box<dyn TargetSession>,
+    crate::daemon::shell::SessionExecSpec,
+)> {
     let gateway = gateway_with_capability(state, route, Capabilities::EXEC).await?;
     gateway
-        .open_exec_session(&route.end_target, argv, cli_shell, no_shell)
+        .open_exec_session(
+            &route.end_target,
+            argv,
+            cli_shell,
+            no_shell,
+            shell_command,
+            allocate_pty,
+        )
         .await
         .map_err(|e| anyhow!("{}", e.user_message()))
 }
@@ -456,7 +377,7 @@ pub async fn open_exec_session(
 /// code. Reused by the Execute RPC handler (replacing the old gateway.exec).
 pub async fn drive_exec(
     sess: Box<dyn TargetSession>,
-    command: String,
+    spec: crate::daemon::shell::SessionExecSpec,
     tty: bool,
     cols: u32,
     rows: u32,
@@ -464,27 +385,34 @@ pub async fn drive_exec(
     mut stdin_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 ) -> Result<i32> {
     let (writer, mut stream) = sess.split();
-    if tty && cols > 0 && rows > 0 {
-        let _ = writer.request_pty("xterm-256color", cols, rows, &[]).await;
+    if tty {
+        let pty_cols = if cols > 0 { cols } else { 80 };
+        let pty_rows = if rows > 0 { rows } else { 24 };
+        let _ = writer
+            .request_pty("xterm-256color", pty_cols, pty_rows, &[])
+            .await;
     }
-    writer.exec(&command).await?;
+    writer.exec_spec(&spec).await?;
     // Stdin forwarding runs as its own task: a parked `write_stdin` (remote
     // stopped reading stdin) must not stop event consumption below, or the
     // remote can never drain its output and resume.
-    if let Some(mut stdin_rx) = stdin_rx.take() {
-        tokio::spawn(async move {
+    let stdin_task = if let Some(mut stdin_rx) = stdin_rx.take() {
+        Some(tokio::spawn(async move {
             while let Some(d) = stdin_rx.recv().await {
                 if writer.write_stdin(&d).await.is_err() {
                     return;
                 }
             }
             let _ = writer.eof().await;
-        });
+        }))
     } else {
         // No stdin channel — signal EOF immediately so the session's spawned
         // exec task knows not to wait for stdin data.
         let _ = writer.eof().await;
-    }
+        drop(writer);
+        None
+    };
+    let mut exit_code = 255;
     while let Some(ev) = stream.next().await {
         match ev {
             SessionEvent::Stdout(d) => {
@@ -493,20 +421,32 @@ pub async fn drive_exec(
             SessionEvent::Stderr(d) => {
                 let _ = sender.send(ServerEvent::Stderr { data: d });
             }
-            SessionEvent::ExitStatus(c) => return Ok(c),
+            SessionEvent::ExitStatus(c) => {
+                exit_code = c;
+                break;
+            }
             SessionEvent::ExitSignal(s) => {
                 let _ = sender.send(ServerEvent::Stderr {
                     data: format!("killed by signal {s}\n").into_bytes(),
                 });
-                return Ok(255);
+                exit_code = 255;
+                break;
             }
             // EOF only closes the output side. SSH may deliver exit-status
             // after EOF, so keep consuming events until the session closes.
             SessionEvent::Eof => continue,
-            SessionEvent::HostKeyRejected { message } => return Err(anyhow!(message)),
+            SessionEvent::HostKeyRejected { message } => {
+                if let Some(t) = stdin_task {
+                    t.abort();
+                }
+                return Err(anyhow!(message));
+            }
         }
     }
-    Ok(255)
+    if let Some(t) = stdin_task {
+        t.abort();
+    }
+    Ok(exit_code)
 }
 
 /// Drive a `TargetSession` for an interactive (`xho exec -it`) session: request
@@ -515,7 +455,7 @@ pub async fn drive_exec(
 /// Execute RPC handler drives exactly as it did for the legacy gateway path.
 pub async fn drive_interactive(
     sess: Box<dyn TargetSession>,
-    exec_command: Option<String>,
+    exec_command: Option<crate::daemon::shell::SessionExecSpec>,
     cols: u32,
     rows: u32,
 ) -> Result<InteractiveHandle> {
@@ -526,7 +466,7 @@ pub async fn drive_interactive(
         .request_pty("xterm-256color", cols, rows, &[])
         .await?;
     match exec_command {
-        Some(cmd) => writer.exec(&cmd).await?,
+        Some(spec) => writer.exec_spec(&spec).await?,
         None => writer.shell().await?,
     }
 
@@ -582,13 +522,12 @@ pub async fn drive_interactive(
         }
         let _ = exit_tx.send(255);
     });
-    let _ = input_task;
-
+    let input_abort = input_task.abort_handle();
     Ok(InteractiveHandle {
         stdin_tx,
         resize_tx,
         stdout_rx,
         exit_rx,
-        abort_handles: vec![task.abort_handle()],
+        abort_handles: vec![task.abort_handle(), input_abort],
     })
 }

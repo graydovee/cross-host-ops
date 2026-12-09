@@ -56,6 +56,7 @@ proptest! {
             term_rows,
             shell: String::new(),
             no_shell: false,
+            shell_command: false,
         };
 
         let result = validate_interactive_request(&req);
@@ -110,6 +111,7 @@ proptest! {
             term_rows,
             shell: String::new(),
             no_shell: false,
+            shell_command: false,
         };
 
         let result = validate_interactive_request(&req);
@@ -149,6 +151,7 @@ proptest! {
             term_rows,
             shell: String::new(),
             no_shell: false,
+            shell_command: false,
         };
 
         let result = validate_interactive_request(&req);
@@ -188,6 +191,7 @@ proptest! {
             term_rows,
             shell: String::new(),
             no_shell: false,
+            shell_command: false,
         };
 
         let result = validate_interactive_request(&req);

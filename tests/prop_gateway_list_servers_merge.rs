@@ -48,7 +48,9 @@ impl Gateway for OkGateway {
         _argv: &[String],
         _shell: &str,
         _no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        _shell_command: bool,
+        _allocate_pty: bool,
+    ) -> Result<(Box<dyn TargetSession>, xho::daemon::shell::SessionExecSpec), GatewayError> {
         unimplemented!("not needed for this test")
     }
     async fn open_session(&self, _target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
@@ -91,7 +93,9 @@ impl Gateway for UnsupportedGateway {
         _argv: &[String],
         _shell: &str,
         _no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        _shell_command: bool,
+        _allocate_pty: bool,
+    ) -> Result<(Box<dyn TargetSession>, xho::daemon::shell::SessionExecSpec), GatewayError> {
         unimplemented!("not needed for this test")
     }
     async fn open_session(&self, _target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {

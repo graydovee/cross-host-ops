@@ -46,6 +46,8 @@ message SessionOpen {
   repeated string argv = 2;
   string shell = 3;
   bool no_shell = 4;
+  bool shell_command = 5;
+  bool allocate_pty = 6;
 }
 message SessionPty { string term = 1; uint32 cols = 2; uint32 rows = 3; }
 message SessionEnv { string key = 1; string value = 2; }
@@ -115,6 +117,7 @@ message StartRequest {
   string shell = 10;   // --shell value; empty = not specified, daemon resolves from server.toml
   bool no_shell = 11;  // --no-shell flag; true = disable wrapping regardless of config
   FlagIntent stdin_intent = 12;
+  bool shell_command = 13; // true when argv[0] is a raw shell command string (no `--`)
 }
 
 message ConfirmRequest {
@@ -229,8 +232,11 @@ message ExecuteResponse {
     InfoResponse info = 6;
     ErrorResponse error = 7;
     AuthPrompt auth_prompt = 8;
+    Started started = 9;
   }
 }
+
+message Started {}
 
 message CopyResponse {
   oneof event {

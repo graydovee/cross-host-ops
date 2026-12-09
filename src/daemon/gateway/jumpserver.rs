@@ -33,7 +33,7 @@ use crate::daemon::resolver::derive_target_ip;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::jumpserver::JumpserverSession;
 use crate::daemon::session::shell_copy;
-use crate::daemon::shell::{build_remote_command, resolve_shell};
+use crate::daemon::shell::resolve_shell;
 
 use super::auth::{
     AuthPrompt, AuthPrompter, ClientHandler, EndpointTrustRequest, HostKeyRejection,
@@ -639,14 +639,25 @@ impl Gateway for JumpserverGateway {
         argv: &[String],
         _shell: &str,
         _no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        shell_command: bool,
+        _allocate_pty: bool,
+    ) -> Result<
+        (
+            Box<dyn TargetSession>,
+            crate::daemon::shell::SessionExecSpec,
+        ),
+        GatewayError,
+    > {
         // The jumpserver PTY is already at the asset's shell prompt, so shell
         // wrapping (e.g. `bash -ic '…'`) is unnecessary and harmful: the `-i`
         // flag keeps the subshell alive, preventing the exit-code sentinel from
-        // firing. Build the command directly from argv instead.
-        let command = build_remote_command(argv);
+        // firing. Build the command directly from argv/shell_command instead.
+        let command = crate::daemon::shell::build_final_command(argv, "", shell_command, false);
         let session = self.open_session_inner(target).await?;
-        Ok((session, command))
+        Ok((
+            session,
+            crate::daemon::shell::SessionExecSpec::Command(command),
+        ))
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {

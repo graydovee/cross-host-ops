@@ -49,7 +49,7 @@ pub async fn process_list_servers(
     };
 
     // Iterate static gateways (config declaration order).
-    for (name, gateway) in &state.gateways {
+    for (name, gateway) in state.static_gateways_snapshot().await {
         // Skip gateways that don't declare LIST (e.g. Jumpserver bastion) —
         // calling list_servers would just return Unsupported, so we never
         // surface it to the client in the first place.
@@ -57,7 +57,7 @@ pub async fn process_list_servers(
             continue;
         }
 
-        let source_tag = make_source(name);
+        let source_tag = make_source(&name);
         match tokio::time::timeout(
             LIST_SERVERS_TIMEOUT,
             gateway.list_servers_with_options(ListServersOptions { no_recurse }),

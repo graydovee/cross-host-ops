@@ -9,6 +9,7 @@
 
 ## latest
 
+- 2026-12-08 [bug] 修复 `xho exec` 输出非预期 `bash: cannot set terminal process group` 警告与多层 shell 包装（默认 `ssh.tty` 改为 `false`），并将代理审查提前至远端执行前，同步修复会话传输、连接池死锁与配置热重载问题。
 - 2026-12-08 [bug] 清单目标现在有可用的主机 key 信任流程（新增 `[ssh] host_key_policy`，默认 `ask`：确认一次指纹后自动记录），拒绝以退出码 126 给出确切的信任命令，不再误报为可重试的传输错误。
 - 2026-12-08 [feat] 新增 `xho host trust <目标>`：查看或记录目标的 SSH 主机 key（`--fingerprint` 固定指纹、`--replace` 在确认密钥变更后重新信任），经网关与 reverse proxy 同样可用。
 

@@ -37,7 +37,7 @@ proptest! {
     /// produce output identical to `build_remote_command(argv)`.
     #[test]
     fn prop_disabled_wrapping_identity(argv in arb_argv()) {
-        let with_empty_shell = build_final_command(&argv, "");
+        let with_empty_shell = build_final_command(&argv, "", false, false);
         let direct = build_remote_command(&argv);
 
         prop_assert_eq!(

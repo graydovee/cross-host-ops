@@ -86,36 +86,62 @@ fn write_raw_mode_diagnostic(message: &str) -> Result<()> {
 
 /// Detect whether a `--` separator was used between the target and the first cmd token.
 ///
-/// Scans `std::env::args_os()` for a literal `--` that appears after the target positional.
-/// This is necessary because clap's `trailing_var_arg` consumes all tokens after target
-/// into `cmd`, stripping the `--` from the parsed result.
+/// Scans `std::env::args_os()` for a literal `--` immediately after the target
+/// positional argument, skipping known value-taking options (`--timeout`, `--shell`).
 pub(crate) fn detect_double_dash_separator(target: &str) -> bool {
     let raw_args: Vec<_> = env::args_os().collect();
     let target_os = OsStr::new(target);
 
-    // Find the position of "exec" subcommand in raw args.
-    let exec_pos = match raw_args.iter().position(|a| a == OsStr::new("exec")) {
-        Some(p) => p,
-        None => return false,
+    // Find the position of "exec" subcommand in raw args (skip global options).
+    let mut i = 1;
+    let mut exec_pos = None;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == OsStr::new("exec") {
+            exec_pos = Some(i);
+            break;
+        }
+        if arg == OsStr::new("--output") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let Some(exec_pos) = exec_pos else {
+        return false;
     };
 
-    // Find the target position after "exec" (skip options like --tty, --timeout, etc.)
-    let target_pos = match raw_args[exec_pos + 1..].iter().position(|a| a == target_os) {
-        Some(p) => exec_pos + 1 + p,
-        None => return false,
-    };
-
-    // Check if the token immediately after target is `--`.
-    raw_args
-        .get(target_pos + 1)
-        .map(|a| a == OsStr::new("--"))
-        .unwrap_or(false)
+    // Scan tokens after "exec" to find the target positional argument.
+    let mut j = exec_pos + 1;
+    while j < raw_args.len() {
+        let arg = &raw_args[j];
+        if arg == OsStr::new("--") {
+            return false;
+        }
+        if arg == OsStr::new("--timeout") || arg == OsStr::new("--shell") {
+            j += 2;
+            continue;
+        }
+        if arg.to_string_lossy().starts_with('-') {
+            j += 1;
+            continue;
+        }
+        if arg == target_os {
+            return raw_args
+                .get(j + 1)
+                .map(|a| a == OsStr::new("--"))
+                .unwrap_or(false);
+        }
+        return false;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_command(
     target: String,
     argv: Vec<String>,
+    shell_command: bool,
     resolved_tty: bool,
     tty_intent: FlagIntent,
     resolved_stdin: bool,
@@ -137,6 +163,7 @@ pub(crate) async fn run_command(
         return run_interactive(
             target,
             argv,
+            shell_command,
             timeout_ms,
             cli_shell,
             no_shell,
@@ -147,7 +174,14 @@ pub(crate) async fn run_command(
         .await;
     }
 
-    // Batch execution path: request_pty + exec without sentinel.
+    let (term_cols, term_rows) = if resolved_tty {
+        let (c, r) = get_terminal_size();
+        (c as u32, r as u32)
+    } else {
+        (0, 0)
+    };
+
+    // Batch execution path.
     let mut client = connect_data_client(ClientAccess::AutoStart).await?;
 
     let (tx, rx) = mpsc::channel(8);
@@ -161,70 +195,20 @@ pub(crate) async fn run_command(
             stdin_intent: rpc::FlagIntent::from(stdin_intent) as i32,
             timeout_ms,
             interactive: false,
-            term_cols: 0,
-            term_rows: 0,
+            term_cols,
+            term_rows,
             shell: cli_shell,
             no_shell,
+            shell_command,
         })),
     })
     .await
     .map_err(|_| anyhow!("failed to send execute request"))?;
 
-    // If stdin forwarding is requested, spawn a task that reads from tokio stdin
-    // and sends data on the bidirectional stream.
-    //
-    // EOF semantics: instead of relying on closing the gRPC request stream
-    // (which is unreliable across SSH-tunneled gRPC hops), we send an
-    // EXPLICIT zero-length StdinData message as an EOF sentinel.  Daemons
-    // along the path interpret an empty StdinData payload as "no more stdin"
-    // and propagate it downstream.  We then keep the sender alive for the
-    // remainder of the call so the bidirectional stream stays healthy.
-    let response_tx = if resolved_stdin {
-        let stdin_tx = tx.clone();
-        tokio::spawn(async move {
-            let mut tokio_stdin = tokio::io::stdin();
-            let mut buf = [0u8; 4096];
-            loop {
-                match tokio_stdin.read(&mut buf).await {
-                    Ok(0) => {
-                        // Local stdin EOF: send explicit empty StdinData as
-                        // an EOF sentinel rather than just dropping the sender.
-                        let eof_msg = rpc::ExecuteRequest {
-                            request: Some(rpc::execute_request::Request::StdinData(
-                                rpc::StdinData { data: Vec::new() },
-                            )),
-                        };
-                        let _ = stdin_tx.send(eof_msg).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let msg = rpc::ExecuteRequest {
-                            request: Some(rpc::execute_request::Request::StdinData(
-                                rpc::StdinData {
-                                    data: buf[..n].to_vec(),
-                                },
-                            )),
-                        };
-                        if stdin_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            // stdin_tx (the clone) drops here.  The MAIN tx returned in
-            // `response_tx` keeps the request channel open for the rest of
-            // the call so confirm/auth replies can still be sent if needed
-            // and so the gRPC stream stays open until ExitStatus arrives.
-        });
-        Some(tx)
-    } else {
-        Some(tx)
-    };
-
     let response = client.execute(ReceiverStream::new(rx)).await?;
     let mut stream = response.into_inner();
     let mut exit_code = 1;
+    let mut stdin_spawned = false;
 
     loop {
         let message = match stream.message().await {
@@ -240,6 +224,44 @@ pub(crate) async fn run_command(
             .event
             .ok_or_else(|| anyhow!("execute stream returned empty event"))?
         {
+            rpc::execute_response::Event::Started(_) => {
+                // Start forwarding stdin only after review/confirmation/host-key
+                // prompts have completed so prompts never race with piped stdin.
+                if resolved_stdin && !stdin_spawned {
+                    stdin_spawned = true;
+                    let stdin_tx = tx.clone();
+                    tokio::spawn(async move {
+                        let mut tokio_stdin = tokio::io::stdin();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match tokio_stdin.read(&mut buf).await {
+                                Ok(0) => {
+                                    let eof_msg = rpc::ExecuteRequest {
+                                        request: Some(rpc::execute_request::Request::StdinData(
+                                            rpc::StdinData { data: Vec::new() },
+                                        )),
+                                    };
+                                    let _ = stdin_tx.send(eof_msg).await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let msg = rpc::ExecuteRequest {
+                                        request: Some(rpc::execute_request::Request::StdinData(
+                                            rpc::StdinData {
+                                                data: buf[..n].to_vec(),
+                                            },
+                                        )),
+                                    };
+                                    if stdin_tx.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
+            }
             rpc::execute_response::Event::Stdout(chunk) => {
                 io::stdout().write_all(&chunk.data)?;
                 io::stdout().flush()?;
@@ -251,22 +273,16 @@ pub(crate) async fn run_command(
             rpc::execute_response::Event::ReviewResult(_result) => {}
             rpc::execute_response::Event::ConfirmRequired(confirm) => {
                 let allow = prompt_for_confirmation(&confirm.reason, yes)?;
-                let Some(ref response_tx) = response_tx else {
-                    return Err(anyhow!(
-                        "received ConfirmRequired but no response channel available"
-                    ));
-                };
-                response_tx
-                    .send(rpc::ExecuteRequest {
-                        request: Some(rpc::execute_request::Request::Confirm(
-                            rpc::ConfirmRequest {
-                                execution_id: confirm.execution_id,
-                                allow,
-                            },
-                        )),
-                    })
-                    .await
-                    .map_err(|_| anyhow!("failed to send confirmation request"))?;
+                tx.send(rpc::ExecuteRequest {
+                    request: Some(rpc::execute_request::Request::Confirm(
+                        rpc::ConfirmRequest {
+                            execution_id: confirm.execution_id,
+                            allow,
+                        },
+                    )),
+                })
+                .await
+                .map_err(|_| anyhow!("failed to send confirmation request"))?;
             }
             rpc::execute_response::Event::AuthPrompt(prompt) => {
                 let value = if prompt.kind == "host_key" {
@@ -285,18 +301,12 @@ pub(crate) async fn run_command(
                 } else {
                     prompt_for_auth_input(&prompt.message, prompt.secret)?
                 };
-                let Some(ref response_tx) = response_tx else {
-                    return Err(anyhow!(
-                        "received AuthPrompt but no response channel available"
-                    ));
-                };
-                response_tx
-                    .send(crate::protocol::execute_auth_input_request(
-                        prompt.prompt_id,
-                        value,
-                    ))
-                    .await
-                    .map_err(|_| anyhow!("failed to send auth input request"))?;
+                tx.send(crate::protocol::execute_auth_input_request(
+                    prompt.prompt_id,
+                    value,
+                ))
+                .await
+                .map_err(|_| anyhow!("failed to send auth input request"))?;
             }
             rpc::execute_response::Event::ExitStatus(status) => {
                 exit_code = status.code;
@@ -331,6 +341,7 @@ pub(crate) async fn run_command(
 pub(crate) async fn run_interactive(
     target: String,
     argv: Vec<String>,
+    shell_command: bool,
     timeout_ms: u64,
     shell: String,
     no_shell: bool,
@@ -358,6 +369,7 @@ pub(crate) async fn run_interactive(
             term_rows: rows as u32,
             shell,
             no_shell,
+            shell_command,
         })),
     })
     .await
@@ -366,66 +378,25 @@ pub(crate) async fn run_interactive(
     let response = client.execute(ReceiverStream::new(rx)).await?;
     let mut stream = response.into_inner();
 
-    // Step 3: Set terminal to raw mode with RAII guard.
-    let _guard = set_raw_mode_stdin()?;
+    // Defer entering raw mode and spawning stdin/resize tasks until the daemon
+    // confirms Started (after review, confirmation, and host-key prompts).
+    let mut _raw_guard: Option<crate::cli::tty::RawModeGuard> = None;
+    let mut stdin_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut sigwinch_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    // Step 4: Spawn stdin forwarding task (channel capacity 32 via tx clone).
-    let stdin_tx = tx.clone();
-    let stdin_task = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        let mut stdin = tokio::io::stdin();
-        loop {
-            match stdin.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let msg = rpc::ExecuteRequest {
-                        request: Some(rpc::execute_request::Request::StdinData(rpc::StdinData {
-                            data: buf[..n].to_vec(),
-                        })),
-                    };
-                    if stdin_tx.send(msg).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    // Step 5: Spawn terminal-resize watcher (SIGWINCH on Unix, polling on
-    // Windows). It emits (cols, rows) tuples; a forwarder converts them to
-    // WindowResize RPCs on the execute stream.
-    let (resize_notice_tx, mut resize_notice_rx) = mpsc::channel::<(u16, u16)>(8);
-    tty::spawn_resize_watcher(resize_notice_tx);
-    let resize_rpc_tx = tx.clone();
-    let sigwinch_task = tokio::spawn(async move {
-        while let Some((cols, rows)) = resize_notice_rx.recv().await {
-            let msg = rpc::ExecuteRequest {
-                request: Some(rpc::execute_request::Request::WindowResize(
-                    rpc::WindowResize {
-                        cols: cols as u32,
-                        rows: rows as u32,
-                    },
-                )),
-            };
-            if resize_rpc_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Step 6: Process response stream — write stdout directly, handle exit.
+    // Process response stream — write stdout/stderr, handle prompts & exit.
     let mut exit_code = 1;
     loop {
         let message = match stream.message().await {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(e) => {
-                // gRPC stream broke (daemon restart, SSH connection lost, etc.).
-                // Return a typed error — the RawModeGuard restores the terminal
-                // on return, then main's eprintln prints cleanly.
-                stdin_task.abort();
-                sigwinch_task.abort();
+                if let Some(t) = stdin_task.take() {
+                    t.abort();
+                }
+                if let Some(t) = sigwinch_task.take() {
+                    t.abort();
+                }
                 return Err(
                     crate::exit_codes::XhoError::Internal(format!("connection lost: {e}")).into(),
                 );
@@ -435,20 +406,72 @@ pub(crate) async fn run_interactive(
             .event
             .ok_or_else(|| anyhow!("execute stream returned empty event"))?
         {
+            rpc::execute_response::Event::Started(_) => {
+                if _raw_guard.is_none() {
+                    _raw_guard = Some(set_raw_mode_stdin()?);
+                    let stdin_tx = tx.clone();
+                    stdin_task = Some(tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let mut stdin = tokio::io::stdin();
+                        loop {
+                            match stdin.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    let msg = rpc::ExecuteRequest {
+                                        request: Some(rpc::execute_request::Request::StdinData(
+                                            rpc::StdinData {
+                                                data: buf[..n].to_vec(),
+                                            },
+                                        )),
+                                    };
+                                    if stdin_tx.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+
+                    let (resize_notice_tx, mut resize_notice_rx) = mpsc::channel::<(u16, u16)>(8);
+                    tty::spawn_resize_watcher(resize_notice_tx);
+                    let resize_rpc_tx = tx.clone();
+                    sigwinch_task = Some(tokio::spawn(async move {
+                        while let Some((cols, rows)) = resize_notice_rx.recv().await {
+                            let msg = rpc::ExecuteRequest {
+                                request: Some(rpc::execute_request::Request::WindowResize(
+                                    rpc::WindowResize {
+                                        cols: cols as u32,
+                                        rows: rows as u32,
+                                    },
+                                )),
+                            };
+                            if resize_rpc_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+            }
             rpc::execute_response::Event::Stdout(chunk) => {
                 io::stdout().write_all(&chunk.data)?;
                 io::stdout().flush()?;
+            }
+            rpc::execute_response::Event::Stderr(chunk) => {
+                io::stderr().write_all(&chunk.data)?;
+                io::stderr().flush()?;
             }
             rpc::execute_response::Event::ExitStatus(status) => {
                 exit_code = status.code;
                 break;
             }
             rpc::execute_response::Event::Error(error) => {
-                // Return a typed error — the RawModeGuard (_guard) restores the
-                // terminal on return, then main's eprintln prints the message
-                // cleanly. This avoids double-printing.
-                stdin_task.abort();
-                sigwinch_task.abort();
+                if let Some(t) = stdin_task.take() {
+                    t.abort();
+                }
+                if let Some(t) = sigwinch_task.take() {
+                    t.abort();
+                }
                 return Err(super::classify_daemon_error_kind(
                     rpc::ErrorKind::try_from(error.kind).unwrap_or(rpc::ErrorKind::Unspecified),
                     &error.message,
@@ -456,18 +479,19 @@ pub(crate) async fn run_interactive(
                 .into());
             }
             rpc::execute_response::Event::Info(info) => {
-                write_raw_mode_diagnostic(&info.message)?;
+                if _raw_guard.is_some() {
+                    write_raw_mode_diagnostic(&info.message)?;
+                } else {
+                    eprintln!("{}", info.message);
+                }
             }
             rpc::execute_response::Event::AuthPrompt(prompt) => {
+                let is_raw = _raw_guard.is_some();
                 let value = if prompt.kind == "host_key" {
                     if yes {
-                        // -y approves unknown host keys (changed keys are
-                        // still refused).
                         "y".to_string()
                     } else {
-                        // The terminal is in raw mode: read the answer
-                        // byte-by-byte with manual echo from /dev/tty.
-                        match confirm_host_key(&prompt.message, true) {
+                        match confirm_host_key(&prompt.message, is_raw) {
                             Ok(true) => "y".to_string(),
                             Ok(false) | Err(_) => "n".to_string(),
                         }
@@ -499,8 +523,15 @@ pub(crate) async fn run_interactive(
         }
     }
 
-    // Step 7: Cleanup — abort tasks, guard drops automatically restoring terminal.
-    stdin_task.abort();
-    sigwinch_task.abort();
-    Ok(cap_remote_exit_code(exit_code))
+    if let Some(t) = stdin_task.take() {
+        t.abort();
+    }
+    if let Some(t) = sigwinch_task.take() {
+        t.abort();
+    }
+    if exit_code == 124 && timeout_ms > 0 {
+        Ok(124)
+    } else {
+        Ok(cap_remote_exit_code(exit_code))
+    }
 }

@@ -1,43 +1,29 @@
-#[allow(dead_code)]
 pub mod authorized_keys;
-#[allow(dead_code)]
+pub mod config_store;
 pub mod connection_manager;
-#[allow(dead_code)]
+pub mod exec_handler;
 pub mod gateway;
-#[allow(dead_code)]
 pub mod host_key;
-#[allow(dead_code)]
 pub mod jumpserver_engine;
-#[allow(dead_code)]
+pub mod oversight_glue;
 pub mod proxy_server;
-#[allow(dead_code)]
 pub mod resolver;
-#[allow(dead_code)]
 pub mod reverse_client;
-#[allow(dead_code)]
 pub mod reverse_proxy;
-#[allow(dead_code)]
 pub mod rpc;
-#[allow(dead_code)]
 mod rpc_auth;
-#[allow(dead_code)]
 pub mod session;
-#[allow(dead_code)]
 pub mod shell;
-#[allow(dead_code)]
 pub mod ssh_server;
-#[allow(dead_code)]
+pub mod state;
 pub mod token_store;
 
 use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use russh::keys::ssh_key::{self, LineEnding};
 use russh::server::{self, Server as _};
 use tokio::fs;
 use tokio::net::TcpListener;
@@ -55,202 +41,31 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use self::ssh_server::{IncomingConn, LocalConn, RemoteSshServer, load_host_keys};
-use crate::config::{
-    AppConfig, GatewayConfig, ReviewAction, RiskLevel, default_config_path, load_server_config,
-    validate_gateways,
+use self::config_store::{
+    atomic_write_config, ensure_host_key_file, ensure_remote_host_key, ensure_remote_parent,
+    ensure_socket_parent,
 };
+use self::exec_handler::process_execute;
+use self::oversight_glue::{
+    Enforced, audit_event_result, audit_session_op, audit_started, review_session_request,
+    run_review, wait_for_copy_confirmation,
+};
+use self::ssh_server::{IncomingConn, LocalConn, RemoteSshServer, load_host_keys};
+pub use self::state::{CliStartOptions, DaemonOrigin, DaemonState};
+use self::state::{build_daemon_gateways, resolve_target_with_merged_view};
+use crate::config::{AppConfig, GatewayConfig, default_config_path, load_server_config};
 use crate::logging::init_logging;
 #[cfg(unix)]
 use crate::logging::reopen_log_output;
 use crate::oversight::audit;
-use crate::oversight::{
-    AuditEvent, Caller, Operation, OperationDetail, OperationKind, Oversight, ReviewDecision,
-    ReviewOutcome, SessionKind, extract_caller,
-};
-use crate::protocol::{self, ExecRequest, ServerEvent, rpc as proto_rpc};
+use crate::oversight::{OperationDetail, OperationKind, Oversight, SessionKind, extract_caller};
+use crate::protocol::{self, ExecRequest, rpc as proto_rpc};
 use crate::types::{CopyDirection, CopyFrame, CopySpec};
 
-use self::gateway::Gateway;
 use self::gateway::Route;
 use self::gateway::auth::{
     AuthPrompter, EndpointTrustRequest, parse_remote_target, trust_endpoint,
 };
-use self::resolver::{ResolveResult, Resolver};
-use self::shell::build_final_command;
-
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DaemonOrigin {
-    CliSpawned,
-    External,
-}
-
-impl DaemonOrigin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CliSpawned => "cli_spawned",
-            Self::External => "external",
-        }
-    }
-
-    pub fn cli_controllable(self) -> bool {
-        matches!(self, Self::CliSpawned)
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CliStartOptions {
-    pub config_path: Option<String>,
-    pub log_level: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// DaemonState — Gateway-based (the only daemon state)
-// ---------------------------------------------------------------------------
-
-/// The daemon state backed by the Gateway architecture.
-/// Each gateway manages its own connections internally.
-#[derive(Clone)]
-pub struct DaemonState {
-    pub config_path: PathBuf,
-    pub config: Arc<RwLock<AppConfig>>,
-    /// All gateways, ordered by config declaration. "local" is always first.
-    pub gateways: Vec<(String, Arc<dyn Gateway>)>,
-    pub oversight: Oversight,
-    pub shutdown_tx: mpsc::Sender<()>,
-    pub origin: DaemonOrigin,
-    pub cli_start_options: CliStartOptions,
-    /// Short-lived tokens issued by `xho token gen`, accepted by `auth_password`.
-    pub token_store: token_store::TokenStore,
-    /// Serializes authorized_keys appends from concurrent bootstrap RPCs.
-    pub authorized_keys_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Dynamic gateways from reverse proxy connections.
-    pub reverse_proxy_registry: Arc<reverse_proxy::ReverseProxyRegistry>,
-}
-
-impl DaemonState {
-    /// Reload the gateways configuration from disk.
-    ///
-    /// Re-reads the config file, runs `validate_gateways` on the new
-    /// `gateways` list, and on success swaps the active config inside
-    /// `Arc<RwLock<AppConfig>>`. On failure, logs the error and keeps the
-    /// prior configuration unchanged.
-    ///
-    /// Note: swaps the `gateways`, `audit`, and `ssh` sections. Gateways are
-    /// NOT rebuilt here — a full restart is needed for gateway topology
-    /// changes; the `ssh` section is picked up per connection attempt.
-    pub async fn reload_config(&self) {
-        let new_config = match AppConfig::load(Some(&self.config_path)) {
-            Ok(cfg) => cfg,
-            Err(error) => {
-                warn!(
-                    error = %format!("{error:#}"),
-                    config_path = %self.config_path.display(),
-                    "failed to read config during reload; keeping prior config"
-                );
-                return;
-            }
-        };
-
-        if let Err(error) = validate_gateways(&new_config.gateways) {
-            warn!(
-                error = %format!("{error}"),
-                config_path = %self.config_path.display(),
-                "gateways validation failed during reload; keeping prior config"
-            );
-            return;
-        }
-
-        let mut config = self.config.write().await;
-        config.gateways = new_config.gateways;
-        config.audit = new_config.audit;
-        config.ssh = new_config.ssh;
-        self.oversight.apply_config(&config);
-        info!(
-            config_path = %self.config_path.display(),
-            "gateways reloaded successfully"
-        );
-    }
-
-    /// Find a gateway by name in the ordered list.
-    pub fn find_gateway(&self, name: &str) -> Option<&Arc<dyn Gateway>> {
-        self.gateways
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, gw)| gw)
-    }
-
-    /// Find a gateway by name, checking both static config gateways and
-    /// dynamic reverse proxy gateways.
-    pub async fn find_gateway_any(&self, name: &str) -> Option<Arc<dyn Gateway>> {
-        if let Some((_, gw)) = self.gateways.iter().find(|(n, _)| n == name) {
-            return Some(gw.clone());
-        }
-        self.reverse_proxy_registry.get(name).await
-    }
-
-    /// Collect all gateway names: static + dynamic reverse proxy.
-    pub async fn all_gateway_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.gateways.iter().map(|(n, _)| n.clone()).collect();
-        names.extend(self.reverse_proxy_registry.list_names().await);
-        names
-    }
-}
-
-async fn resolve_target_with_merged_view(
-    state: &DaemonState,
-    target: &str,
-) -> Result<ResolveResult> {
-    // Fast path: dynamic gateway names and _self don't need list_servers.
-    let dynamic_names = state.reverse_proxy_registry.list_names().await;
-    let all_static_names: Vec<String> = state.gateways.iter().map(|(n, _)| n.clone()).collect();
-    let is_gateway_name =
-        all_static_names.iter().any(|n| n == target) || dynamic_names.iter().any(|n| n == target);
-
-    if is_gateway_name && target != "local" {
-        return Ok(ResolveResult {
-            routes: vec![Route {
-                gateway_name: target.to_string(),
-                end_target: "_self".to_string(),
-            }],
-            warning: None,
-        });
-    }
-
-    let config = state.config.read().await.clone();
-    let server_config = load_server_config(std::path::Path::new(&config.ssh.server_config_path))
-        .unwrap_or_default();
-
-    // Fast path for explicitly qualified targets (gateway:server):
-    // skip the expensive list_servers aggregation that would recurse
-    // through reverse proxy connections.
-    if target.contains(':') && !target.starts_with('[') {
-        let resolver = Resolver::new(&config, &server_config, &config.gateways)
-            .with_dynamic_gateways(&dynamic_names);
-        return resolver.resolve_with_warning(target);
-    }
-
-    // Full path with merged view for bare alias disambiguation.
-    let (tagged_entries, source_status) = rpc::process_list_servers(state, false).await;
-    let merged_rows = tagged_entries
-        .into_iter()
-        .map(|(server, source)| protocol::ServerListRow { source, server })
-        .collect::<Vec<_>>();
-    let dynamic_names = state.reverse_proxy_registry.list_names().await;
-    let resolver = Resolver::with_merged_view(
-        &config,
-        &server_config,
-        &config.gateways,
-        &merged_rows,
-        &source_status,
-    )
-    .with_dynamic_gateways(&dynamic_names);
-    resolver.resolve_with_warning(target)
-}
 
 // ---------------------------------------------------------------------------
 // RPC service
@@ -291,7 +106,7 @@ pub async fn run_with_overrides(
     let console_mode = std::env::var("TOKIO_CONSOLE").as_deref() == Ok("1");
     let _log_guard = if console_mode {
         console_subscriber::init();
-        eprintln!("tokio-console: task inspector active on 127.0.0.1:6669");
+        info!("tokio-console: task inspector active on 127.0.0.1:6669");
         None
     } else {
         init_logging(loaded.server.log_path.clone(), &loaded.server.log_level)?
@@ -303,46 +118,10 @@ pub async fn run_with_overrides(
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
     // Build all gateways from the configuration.
-    let auth_prompter: Arc<AuthPrompter> = Arc::new(|_req| Box::pin(async { Ok(String::new()) }));
-    let mut gateways = gateway::build_gateways(
-        config.clone(),
-        &loaded.ssh.server_config_path,
-        &loaded.gateways,
-        auth_prompter,
-    );
-
-    // Register LocalhostGateway (_self) when host access is reachable: via the
-    // reverse-proxy allow_host_access flag, or whenever the transparent proxy
-    // is enabled (so `ssh _self@<xhod>` resolves).
+    let gateways = build_daemon_gateways(&config, &loaded);
     if (loaded.reverse_proxy.enable && loaded.reverse_proxy.allow_host_access)
         || loaded.server.proxy.enable
     {
-        // Sessions on this node start in the configured workdir, falling back
-        // to the user's home directory (sshd parity) rather than inheriting
-        // the daemon's cwd.
-        let workdir = loaded
-            .reverse_proxy
-            .workdir
-            .clone()
-            .map(PathBuf::from)
-            .or_else(|| home::home_dir());
-        if let Some(dir) = &workdir {
-            if !dir.is_dir() {
-                warn!(
-                    workdir = %dir.display(),
-                    "reverse_proxy.workdir does not exist; local sessions will fail to start"
-                );
-            }
-        }
-        gateways.push((
-            gateway::localhost::SELF_GATEWAY_NAME.to_string(),
-            Arc::new(gateway::localhost::LocalhostGateway::new(
-                loaded.reverse_proxy.shell.clone(),
-                loaded.reverse_proxy.user.clone(),
-                loaded.server.proxy.sftp_server_path.clone(),
-                workdir,
-            )),
-        ));
         info!("_self (localhost) gateway registered");
     }
 
@@ -351,7 +130,7 @@ pub async fn run_with_overrides(
     let state = DaemonState {
         config_path,
         config: config.clone(),
-        gateways,
+        gateways: Arc::new(RwLock::new(gateways)),
         oversight,
         shutdown_tx,
         origin,
@@ -529,41 +308,48 @@ pub async fn run_with_overrides(
     if state.config.read().await.server.proxy.enable {
         let server_cfg = state.config.read().await.server.clone();
         let proxy_config = server_cfg.proxy.clone();
-        match TcpListener::bind(&proxy_config.listen_addr).await {
-            Ok(listener) => match load_host_keys(Path::new(&proxy_config.host_key_path)) {
-                Ok(host_keys) => {
-                    let mut server = proxy_server::ProxySshServer {
-                        state: state.clone(),
-                        authorized_keys_path: proxy_config.authorized_keys_path.clone(),
-                    };
-                    let config = Arc::new(server::Config {
-                        auth_rejection_time: Duration::from_secs(1),
-                        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-                        keys: host_keys,
-                        inactivity_timeout: server_cfg.inactivity_timeout,
-                        keepalive_interval: Some(state.config.read().await.ssh.keepalive_interval),
-                        ..Default::default()
-                    });
-                    info!(
-                        listen_addr = %proxy_config.listen_addr,
-                        "listening on transparent proxy SSH"
-                    );
-                    tokio::spawn(async move {
-                        if let Err(error) = server.run_on_socket(config, &listener).await {
-                            error!(error = %error, "proxy SSH listener stopped");
-                        }
-                    });
-                }
+        let proxy_key_path = Path::new(&proxy_config.host_key_path);
+        if let Err(error) = ensure_host_key_file(proxy_key_path, "xhod proxy host key").await {
+            warn!(error = %error, "proxy: failed to prepare host key; proxy listener disabled");
+        } else {
+            match TcpListener::bind(&proxy_config.listen_addr).await {
+                Ok(listener) => match load_host_keys(proxy_key_path) {
+                    Ok(host_keys) => {
+                        let mut server = proxy_server::ProxySshServer {
+                            state: state.clone(),
+                            authorized_keys_path: proxy_config.authorized_keys_path.clone(),
+                        };
+                        let config = Arc::new(server::Config {
+                            auth_rejection_time: Duration::from_secs(1),
+                            auth_rejection_time_initial: Some(Duration::from_secs(0)),
+                            keys: host_keys,
+                            inactivity_timeout: server_cfg.inactivity_timeout,
+                            keepalive_interval: Some(
+                                state.config.read().await.ssh.keepalive_interval,
+                            ),
+                            ..Default::default()
+                        });
+                        info!(
+                            listen_addr = %proxy_config.listen_addr,
+                            "listening on transparent proxy SSH"
+                        );
+                        tokio::spawn(async move {
+                            if let Err(error) = server.run_on_socket(config, &listener).await {
+                                error!(error = %error, "proxy SSH listener stopped");
+                            }
+                        });
+                    }
+                    Err(error) => warn!(
+                        error = %error,
+                        "proxy: failed to load host key; proxy listener disabled"
+                    ),
+                },
                 Err(error) => warn!(
                     error = %error,
-                    "proxy: failed to load host key; proxy listener disabled"
+                    addr = %proxy_config.listen_addr,
+                    "proxy: failed to bind; proxy listener disabled"
                 ),
-            },
-            Err(error) => warn!(
-                error = %error,
-                addr = %proxy_config.listen_addr,
-                "proxy: failed to bind; proxy listener disabled"
-            ),
+            }
         }
     }
 
@@ -573,7 +359,7 @@ pub async fn run_with_overrides(
         loop {
             let interval = reaper_state.config.read().await.server.reaper_interval;
             sleep(interval).await;
-            for (_name, gw) in &reaper_state.gateways {
+            for (_name, gw) in reaper_state.static_gateways_snapshot().await {
                 gw.prune_idle().await;
             }
             debug!("idle connection reaper tick");
@@ -623,11 +409,7 @@ pub async fn run_with_overrides(
         });
     }
 
-    let mut reserved_gateway_names: Vec<String> = state
-        .gateways
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
+    let mut reserved_gateway_names = state.static_gateway_names().await;
     if let Ok(server_config) =
         load_server_config(Path::new(&state.config.read().await.ssh.server_config_path))
     {
@@ -702,6 +484,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                     term_rows: start.term_rows,
                     shell: start.shell,
                     no_shell: start.no_shell,
+                    shell_command: start.shell_command,
                 };
                 process_execute(exec, &state, &mut inbound, &sender, caller).await
             }
@@ -863,13 +646,14 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                         .map_err(|_| anyhow!("copy client stream closed"))?;
                 }
 
+                let mut upload_relay_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut download_relay_task: Option<tokio::task::JoinHandle<()>> = None;
                 match spec.direction {
                     CopyDirection::Upload => {
                         let (upload_tx, upload_rx) = mpsc::channel::<CopyFrame>(16);
                         spec.upload_rx = Some(upload_rx);
 
-                        tokio::spawn(async move {
+                        upload_relay_task = Some(tokio::spawn(async move {
                             while let Ok(Some(msg)) = inbound.message().await {
                                 match msg.request {
                                     Some(proto_rpc::copy_request::Request::Frame(frame)) => {
@@ -889,7 +673,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                     Some(proto_rpc::copy_request::Request::Start(_)) | None => {}
                                 }
                             }
-                        });
+                        }));
                     }
                     CopyDirection::Download => {
                         let (download_tx, mut download_rx) = mpsc::channel::<CopyFrame>(16);
@@ -938,6 +722,13 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                         } => {
                             warn!(timeout_ms, "copy timed out");
                             copy_task.abort();
+                            let _ = (&mut copy_task).await;
+                            if let Some(t) = upload_relay_task.take() {
+                                t.abort();
+                            }
+                            if let Some(t) = download_relay_task.take() {
+                                t.abort();
+                            }
                             audit::record(&audit_event_result(
                                 OperationKind::Copy, &caller, &route, gateway_kind,
                                 &execution_id.to_string(), Some(&target_input), Some(timeout_ms),
@@ -950,7 +741,13 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                             break;
                         }
                         result = &mut copy_task => {
+                            if let Some(t) = upload_relay_task.take() {
+                                t.abort();
+                            }
                             if let Err(e) = result? {
+                                if let Some(t) = download_relay_task.take() {
+                                    t.abort();
+                                }
                                 audit::record(&audit_event_result(
                                     OperationKind::Copy, &caller, &route, gateway_kind,
                                     &execution_id.to_string(), Some(&target_input), Some(timeout_ms),
@@ -1004,29 +801,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
         let gateways: Vec<proto_rpc::GatewayStatus> = config
             .gateways
             .iter()
-            .map(|entry| {
-                let (name, kind, address) = match entry {
-                    GatewayConfig::Xhod(c) => {
-                        (c.name.clone(), "xhod".to_string(), c.address.clone())
-                    }
-                    GatewayConfig::Jumpserver(c) => (
-                        c.name.clone(),
-                        "jumpserver".to_string(),
-                        format!("{}:{}", c.host, c.port),
-                    ),
-                    GatewayConfig::Direct(c) => (
-                        c.name.clone(),
-                        "direct".to_string(),
-                        format!("{}:{}", c.host, c.port),
-                    ),
-                };
-                proto_rpc::GatewayStatus {
-                    name,
-                    kind,
-                    address,
-                    sub_status: None,
-                }
-            })
+            .map(gateway_config_to_status)
             .collect();
         let rp_nodes = self
             .state
@@ -1044,7 +819,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
 
         // Aggregate per-gateway connection pool snapshots (real reuse status).
         let mut pools: Vec<proto_rpc::PoolStatus> = Vec::new();
-        for (_name, gw) in &self.state.gateways {
+        for (_name, gw) in self.state.static_gateways_snapshot().await {
             for snap in gw.pool_status().await {
                 pools.push(proto_rpc::PoolStatus {
                     key: snap.key,
@@ -1130,9 +905,15 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
         let rp_names = self.state.reverse_proxy_registry.list_names().await;
         let servers: Vec<proto_rpc::ServerEntry> = tagged_entries
             .iter()
-            .map(|(entry, _source)| {
+            .map(|(entry, source)| {
                 let mut rpc_entry = protocol::server_entry_to_rpc(entry.clone());
-                if rp_names.contains(&entry.alias) {
+                let is_rp_source = matches!(
+                    source,
+                    crate::types::ServerListSource::Gateway(gw) if rp_names.contains(gw)
+                );
+                if is_rp_source
+                    || rp_names.contains(&entry.alias) && entry.auth_kind() == "reverse_proxy"
+                {
                     rpc_entry.auth_kind = "reverse_proxy".to_string();
                 }
                 rpc_entry
@@ -1208,15 +989,17 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                 let (sess, mut pending_exec) = if open.argv.is_empty() {
                     (session::open_target_session(&state, &route).await?, None)
                 } else {
-                    let (sess, command) = session::open_exec_session(
+                    let (sess, spec) = session::open_exec_session(
                         &state,
                         &route,
                         &open.argv,
                         &open.shell,
                         open.no_shell,
+                        open.shell_command,
+                        open.allocate_pty,
                     )
                     .await?;
-                    (sess, Some(command))
+                    (sess, Some(spec))
                 };
                 let (writer, mut events) = sess.split();
 
@@ -1231,6 +1014,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                     bail!("open_session: client stream closed")
                 }
 
+                let session_audit_id = Uuid::new_v4().to_string();
                 // Downlink: session events → response stream. Runs as its own
                 // task so a stalled gRPC consumer only pauses this direction —
                 // the uplink task below keeps reading client requests, which
@@ -1240,6 +1024,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                     let caller = caller.clone();
                     let route = route.clone();
                     let target = target.clone();
+                    let session_audit_id = session_audit_id.clone();
                     tokio::spawn(async move {
                         while let Some(ev) = events.next().await {
                             match ev {
@@ -1273,7 +1058,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                         &caller,
                                         &route,
                                         gateway_kind,
-                                        &Uuid::new_v4().to_string(),
+                                        &session_audit_id,
                                         Some(&target),
                                         None,
                                         "completed",
@@ -1307,14 +1092,16 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                     break;
                                 }
                                 session::SessionEvent::Eof => {
-                                    let _ = send_session_msg(
+                                    if send_session_msg(
                                         &downlink_sender,
                                         proto_rpc::session_response::Msg::Eof(
                                             proto_rpc::SessionEofIndication {},
                                         ),
                                     )
-                                    .await;
-                                    break;
+                                    .await
+                                    {
+                                        break;
+                                    }
                                 }
                                 session::SessionEvent::HostKeyRejected { message } => {
                                     // Keep relaying host-key rejections as
@@ -1351,13 +1138,18 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                             let _ = writer.set_env(&e.key, &e.value).await;
                         }
                         Some(proto_rpc::session_request::Msg::Exec(e)) => {
+                            let resolved_spec = pending_exec.take();
+                            let effective_cmd = resolved_spec
+                                .as_ref()
+                                .map(|s| s.display_command())
+                                .unwrap_or_else(|| e.command.clone());
                             if let Err(reason) = review_session_request(
                                 &state,
                                 &caller,
                                 &route,
                                 gateway_kind,
                                 SessionKind::Exec,
-                                &e.command,
+                                &effective_cmd,
                             )
                             .await
                             {
@@ -1365,16 +1157,21 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                 continue;
                             }
                             audit_session_op(
+                                &session_audit_id,
                                 &caller,
                                 &route,
                                 gateway_kind,
                                 &target,
                                 SessionKind::Exec,
-                                &e.command,
+                                &effective_cmd,
                                 "started",
                             );
-                            let command = pending_exec.take().unwrap_or(e.command);
-                            if let Err(er) = writer.exec(&command).await {
+                            let exec_result = if let Some(spec) = resolved_spec {
+                                writer.exec_spec(&spec).await
+                            } else {
+                                writer.exec(&e.command).await
+                            };
+                            if let Err(er) = exec_result {
                                 try_send_session_error(&sender, &er.to_string());
                             }
                         }
@@ -1393,6 +1190,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                 continue;
                             }
                             audit_session_op(
+                                &session_audit_id,
                                 &caller,
                                 &route,
                                 gateway_kind,
@@ -1420,6 +1218,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                                 continue;
                             }
                             audit_session_op(
+                                &session_audit_id,
                                 &caller,
                                 &route,
                                 gateway_kind,
@@ -1532,9 +1331,18 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                             known_hosts_path: req.known_hosts_path.clone(),
                         });
 
-                        // Add to in-memory config
+                        // Add to in-memory config atomically under write lock (re-check duplicate).
                         {
                             let mut config = self.state.config.write().await;
+                            if config.gateways.iter().any(|g| g.name() == alias) {
+                                return Ok(Response::new(proto_rpc::UpdateConfigResponse {
+                                    success: false,
+                                    message: format!(
+                                        "name '{}' is already used by an existing gateway",
+                                        alias
+                                    ),
+                                }));
+                            }
                             config.gateways.push(new_entry);
                         }
                         if let Err(e) = atomic_write_config(&self.state).await {
@@ -1623,29 +1431,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
         let gateways: Vec<proto_rpc::GatewayStatus> = config
             .gateways
             .iter()
-            .map(|entry| {
-                let (name, kind, address) = match entry {
-                    GatewayConfig::Xhod(c) => {
-                        (c.name.clone(), "xhod".to_string(), c.address.clone())
-                    }
-                    GatewayConfig::Jumpserver(c) => (
-                        c.name.clone(),
-                        "jumpserver".to_string(),
-                        format!("{}:{}", c.host, c.port),
-                    ),
-                    GatewayConfig::Direct(c) => (
-                        c.name.clone(),
-                        "direct".to_string(),
-                        format!("{}:{}", c.host, c.port),
-                    ),
-                };
-                proto_rpc::GatewayStatus {
-                    name,
-                    kind,
-                    address,
-                    sub_status: None,
-                }
-            })
+            .map(gateway_config_to_status)
             .collect();
         Ok(Response::new(proto_rpc::ListGatewaysResponse { gateways }))
     }
@@ -1765,6 +1551,7 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
         request: Request<proto_rpc::TrustHostKeyRequest>,
     ) -> Result<Response<proto_rpc::TrustHostKeyResponse>, Status> {
         rpc_auth::authorize(&request, rpc_auth::RpcClass::Business)?;
+        let caller_scope = rpc_auth::caller_scope(&request);
         let req = request.into_inner();
         let state = self.state.clone();
 
@@ -1789,6 +1576,11 @@ impl proto_rpc::xho_rpc_server::XhoRpc for XhoRpcService {
                 Ok(Response::new(protocol::trust_outcome_to_rpc(outcome)))
             }
             Ok(TrustTarget::Endpoint(endpoint)) => {
+                if caller_scope != rpc_auth::CallerScope::Local {
+                    return Err(Status::permission_denied(
+                        "remote callers may not trust arbitrary raw endpoints",
+                    ));
+                }
                 // `user@host[:port]` targets trust against the daemon's own
                 // known_hosts file.
                 let config = state.config.read().await.clone();
@@ -1853,954 +1645,26 @@ async fn resolve_trust_target(state: &DaemonState, target: &str) -> anyhow::Resu
     }
 }
 
-// ---------------------------------------------------------------------------
-// Execute / Interactive request processing (gateway-based)
-// ---------------------------------------------------------------------------
-
-/// Process an execute request using the gateway architecture.
-async fn process_execute(
-    request: ExecRequest,
-    state: &DaemonState,
-    inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
-    sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
-    caller: Caller,
-) -> Result<()> {
-    if request.argv.is_empty() {
-        bail!("argv must not be empty");
-    }
-
-    // Dispatch to interactive execution path when requested.
-    if request.interactive {
-        if !request.tty {
-            send_execute_event(
-                sender,
-                ServerEvent::Error {
-                    message: "interactive mode requires tty (--tty)".to_string(),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-        if request.term_cols == 0 || request.term_rows == 0 {
-            send_execute_event(
-                sender,
-                ServerEvent::Error {
-                    message: "interactive mode requires term_cols > 0 and term_rows > 0"
-                        .to_string(),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-        return process_interactive_execute(request, state, inbound, sender, caller).await;
-    }
-
-    let execution_id = Uuid::new_v4();
-    let config = state.config.read().await.clone();
-    let resolved = resolve_target_with_merged_view(state, &request.target).await?;
-    let route = resolved
-        .routes
-        .first()
-        .ok_or_else(|| anyhow!("no resolved target candidates"))?;
-    if let Some(warning) = resolved.warning {
-        send_execute_event(sender, ServerEvent::Info { message: warning }).await?;
-    }
-
-    let review_command = build_final_command(&request.argv, &request.shell);
-    let gateway_kind = state
-        .find_gateway_any(&route.gateway_name)
-        .await
-        .map(|g| g.kind());
-
-    info!(
-        execution_id = %execution_id,
-        input = %request.target,
-        end_target = %route.end_target,
-        gateway = %route.gateway_name,
-        "resolved target"
-    );
-
-    // Audit: operation started.
-    audit_started(
-        OperationKind::Exec,
-        &caller,
-        route,
-        gateway_kind,
-        &execution_id.to_string(),
-        Some(&request.target),
-        Some(request.timeout_ms),
-        &OperationDetail::Exec {
-            argv: &request.argv,
-            command: &review_command,
-            interactive: false,
-            tty: request.tty,
-            shell: !request.shell.is_empty(),
-            no_shell: request.no_shell,
-        },
-    );
-
-    // Oversight: AI review (exec).
-    match run_review(
-        state,
-        &config,
-        OperationKind::Exec,
-        &caller,
-        route,
-        gateway_kind,
-        Some(&execution_id.to_string()),
-        Some(request.timeout_ms),
-        &OperationDetail::Exec {
-            argv: &request.argv,
-            command: &review_command,
-            interactive: false,
-            tty: request.tty,
-            shell: !request.shell.is_empty(),
-            no_shell: request.no_shell,
-        },
-    )
-    .await
-    {
-        Enforced::Proceed => {}
-        Enforced::Confirm(reason) => {
-            wait_for_confirmation(execution_id, inbound, sender, &reason).await?;
-        }
-        Enforced::Denied(reason) => {
-            send_execute_event(
-                sender,
-                ServerEvent::Error {
-                    message: format!("command denied: {}", reason),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    }
-
-    // Execute via the unified TargetSession abstraction (all gateway kinds,
-    // including jumpserver via JumpserverSession).
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-
-    // Create stdin forwarding channel when the client requests stdin.
-    let (mut stdin_tx, stdin_rx) = if request.stdin {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
+fn gateway_config_to_status(entry: &GatewayConfig) -> proto_rpc::GatewayStatus {
+    let (name, kind, address) = match entry {
+        GatewayConfig::Xhod(c) => (c.name.clone(), "xhod".to_string(), c.address.clone()),
+        GatewayConfig::Jumpserver(c) => (
+            c.name.clone(),
+            "jumpserver".to_string(),
+            format!("{}:{}", c.host, c.port),
+        ),
+        GatewayConfig::Direct(c) => (
+            c.name.clone(),
+            "direct".to_string(),
+            format!("{}:{}", c.host, c.port),
+        ),
     };
-
-    // Host-key trust ([ssh] host_key_policy = "ask"): confirm unknown keys
-    // with the user before the SSH handshake runs.
-    host_key::ensure_route_trusted(
-        state,
-        &route,
-        &request.target,
-        host_key::TrustPrompt::Exec(host_key::ExecTrustPrompt {
-            sender,
-            inbound,
-            stdin: stdin_tx.as_ref(),
-        }),
-    )
-    .await?;
-
-    let timeout_ms = request.timeout_ms;
-    let stdin_enabled = request.stdin;
-
-    let exec_task: tokio::task::JoinHandle<Result<i32, anyhow::Error>> = {
-        let state = state.clone();
-        let route = route.clone();
-        let argv = request.argv.clone();
-        let cli_shell = request.shell.clone();
-        let no_shell = request.no_shell;
-        let tty = request.tty;
-        let cols = request.term_cols;
-        let rows = request.term_rows;
-        tokio::spawn(async move {
-            let (sess, command) =
-                session::open_exec_session(&state, &route, &argv, &cli_shell, no_shell).await?;
-            session::drive_exec(sess, command, tty, cols, rows, event_tx, stdin_rx).await
-        })
-    };
-    tokio::pin!(exec_task);
-
-    // If timeout is specified, create a deadline future.
-    let timeout_deadline = if timeout_ms > 0 {
-        Some(tokio::time::sleep(Duration::from_millis(timeout_ms)))
-    } else {
-        None
-    };
-    tokio::pin!(timeout_deadline);
-
-    // Track whether the client's inbound stream has closed.  Once it has,
-    // `inbound.message()` returns `Ok(None)` immediately on every poll, which
-    // would otherwise turn the select! loop into a tight busy-loop spamming
-    // logs and starving the exec_task from making progress.
-    let mut inbound_closed = false;
-
-    loop {
-        tokio::select! {
-            Some(event) = event_rx.recv() => {
-                if let Err(error) = send_execute_event(sender, event).await {
-                    debug!(
-                        execution_id = %execution_id,
-                        error = %format!("{error:#}"),
-                        "client receive stream closed; aborting execution"
-                    );
-                    stdin_tx.take();
-                    exec_task.abort();
-                    let _ = (&mut exec_task).await;
-                    return Ok(());
-                }
-            }
-            _ = sender.closed() => {
-                debug!(execution_id = %execution_id, "client receive stream closed; aborting execution");
-                stdin_tx.take();
-                exec_task.abort();
-                let _ = (&mut exec_task).await;
-                return Ok(());
-            }
-            // Handle inbound client messages (StdinData forwarding).  Disabled
-            // once the stream has closed to avoid a busy-loop on Ok(None).
-            msg = inbound.message(), if !inbound_closed => {
-                match msg {
-                    Ok(Some(message)) => {
-                        match message.request {
-                            Some(proto_rpc::execute_request::Request::StdinData(stdin_data)) => {
-                                if stdin_enabled {
-                                    if stdin_data.data.is_empty() {
-                                        // Explicit EOF sentinel: drop stdin sender
-                                        // to signal EOF to the gateway/connection layer.
-                                        // We do NOT close the inbound branch — keep
-                                        // the bidirectional stream alive so the remote
-                                        // can still send stdout/stderr/ExitStatus.
-                                        info!(execution_id = %execution_id, "received explicit stdin EOF sentinel");
-                                        stdin_tx.take();
-                                    } else if let Some(ref tx) = stdin_tx {
-                                        // Forward stdin bytes to gateway; ignore send errors
-                                        // (channel may be closed if process exited).
-                                        info!(execution_id = %execution_id, bytes = stdin_data.data.len(), "forwarding stdin to gateway");
-                                        let _ = tx.send(stdin_data.data).await;
-                                    }
-                                }
-                                // When stdin is not enabled, silently ignore StdinData messages.
-                            }
-                            _ => {
-                                // Ignore other message types in non-interactive mode.
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        debug!(execution_id = %execution_id, "client inbound stream closed");
-                        // Drop the stdin sender to signal EOF to the gateway.
-                        stdin_tx.take();
-                        // Disable this select branch — without this guard, the
-                        // closed stream would yield Ok(None) immediately on
-                        // every poll and the loop would burn CPU and disk I/O.
-                        inbound_closed = true;
-                    }
-                    Err(e) => {
-                        debug!(execution_id = %execution_id, error = %e, "inbound stream error");
-                        // Treat transport errors the same as a clean close so
-                        // we don't spin on a permanently failed stream.
-                        stdin_tx.take();
-                        inbound_closed = true;
-                    }
-                }
-            }
-            // Timeout enforcement: abort execution with exit code 124
-            _ = async {
-                match timeout_deadline.as_mut().as_pin_mut() {
-                    Some(deadline) => deadline.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                warn!(execution_id = %execution_id, timeout_ms, "execution timed out");
-                stdin_tx.take();
-                exec_task.abort();
-                let _ = (&mut exec_task).await;
-                // Drain any remaining events
-                while let Ok(event) = event_rx.try_recv() {
-                    if send_execute_event(sender, event).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                audit::record(&audit_event_result(
-                    OperationKind::Exec,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "timeout",
-                    Some(124),
-                    None,
-                ));
-                let _ = send_execute_event(sender, ServerEvent::ExitStatus { code: 124 }).await;
-                break;
-            }
-            result = &mut exec_task => {
-                let code = match result? {
-                    Ok(c) => c,
-                    Err(e) => {
-                        audit::record(&audit_event_result(
-                            OperationKind::Exec,
-                            &caller,
-                            route,
-                            gateway_kind,
-                            &execution_id.to_string(),
-                            Some(&request.target),
-                            Some(timeout_ms),
-                            "failed",
-                            None,
-                            Some(&e.to_string()),
-                        ));
-                        let _ = send_execute_event(sender, ServerEvent::Error { message: e.to_string() }).await;
-                        return Ok(());
-                    }
-                };
-                while let Ok(event) = event_rx.try_recv() {
-                    if send_execute_event(sender, event).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                info!(execution_id = %execution_id, code, "execution finished");
-                audit::record(&audit_event_result(
-                    OperationKind::Exec,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "completed",
-                    Some(code),
-                    None,
-                ));
-                let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
-                break;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Process an interactive execute request using the gateway architecture.
-async fn process_interactive_execute(
-    request: ExecRequest,
-    state: &DaemonState,
-    inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
-    sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
-    caller: Caller,
-) -> Result<()> {
-    let execution_id = Uuid::new_v4();
-    let config = state.config.read().await.clone();
-    let resolved = resolve_target_with_merged_view(state, &request.target).await?;
-    let route = resolved
-        .routes
-        .first()
-        .ok_or_else(|| anyhow!("no resolved target candidates"))?;
-    if let Some(warning) = resolved.warning {
-        send_execute_event(sender, ServerEvent::Info { message: warning }).await?;
-    }
-
-    let review_command = build_final_command(&request.argv, &request.shell);
-    let gateway_kind = state
-        .find_gateway_any(&route.gateway_name)
-        .await
-        .map(|g| g.kind());
-
-    info!(
-        execution_id = %execution_id,
-        input = %request.target,
-        end_target = %route.end_target,
-        gateway = %route.gateway_name,
-        interactive = true,
-        "resolved target (interactive)"
-    );
-
-    // Audit: operation started.
-    audit_started(
-        OperationKind::ExecInteractive,
-        &caller,
-        route,
-        gateway_kind,
-        &execution_id.to_string(),
-        Some(&request.target),
-        Some(request.timeout_ms),
-        &OperationDetail::Exec {
-            argv: &request.argv,
-            command: &review_command,
-            interactive: true,
-            tty: request.tty,
-            shell: !request.shell.is_empty(),
-            no_shell: request.no_shell,
-        },
-    );
-
-    // Oversight: AI review (exec).
-    match run_review(
-        state,
-        &config,
-        OperationKind::ExecInteractive,
-        &caller,
-        route,
-        gateway_kind,
-        Some(&execution_id.to_string()),
-        Some(request.timeout_ms),
-        &OperationDetail::Exec {
-            argv: &request.argv,
-            command: &review_command,
-            interactive: true,
-            tty: request.tty,
-            shell: !request.shell.is_empty(),
-            no_shell: request.no_shell,
-        },
-    )
-    .await
-    {
-        Enforced::Proceed => {}
-        Enforced::Confirm(reason) => {
-            debug!(execution_id = %execution_id, "waiting for confirmation (interactive)");
-            wait_for_confirmation(execution_id, inbound, sender, &reason).await?;
-        }
-        Enforced::Denied(reason) => {
-            warn!(execution_id = %execution_id, "execution denied by review (interactive)");
-            send_execute_event(
-                sender,
-                ServerEvent::Error {
-                    message: format!("command denied: {}", reason),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    }
-
-    // Host-key trust ([ssh] host_key_policy = "ask"): confirm unknown keys
-    // with the user before the SSH handshake runs.
-    host_key::ensure_route_trusted(
-        state,
-        &route,
-        &request.target,
-        host_key::TrustPrompt::Exec(host_key::ExecTrustPrompt {
-            sender,
-            inbound,
-            stdin: None,
-        }),
-    )
-    .await?;
-
-    // Open interactive session via the unified TargetSession abstraction.
-    let mut handle: session::InteractiveHandle = {
-        let (sess, command) = session::open_exec_session(
-            state,
-            route,
-            &request.argv,
-            &request.shell,
-            request.no_shell,
-        )
-        .await?;
-        let exec_command = if request.argv.is_empty() {
-            None
-        } else {
-            Some(command)
-        };
-        session::drive_interactive(sess, exec_command, request.term_cols, request.term_rows).await?
-    };
-
-    info!(execution_id = %execution_id, "interactive session started");
-
-    // Bidirectional forwarding loop
-    loop {
-        tokio::select! {
-            // Remote stdout → client
-            data = handle.stdout_rx.recv() => {
-                match data {
-                    Some(bytes) => {
-                        if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
-                            debug!(execution_id = %execution_id, "client receive stream closed (interactive)");
-                            abort_interactive_handles(&handle.abort_handles);
-                            break;
-                        }
-                    }
-                    None => {
-                        // stdout closed; the exit code follows immediately (the
-                        // passthrough task sends it right after closing stdout).
-                        // Await it so the client always receives the terminal
-                        // ExitStatus rather than a bare stream end — otherwise
-                        // races between stdout-close and exit-delivery drop the
-                        // exit code (e.g. `xho exec -it -- ls` would lose it).
-                        debug!(execution_id = %execution_id, "stdout channel closed; awaiting exit code");
-                        let code = (&mut handle.exit_rx).await.unwrap_or(255);
-                        info!(execution_id = %execution_id, code, "interactive session exited (after stdout close)");
-                        while let Ok(bytes) = handle.stdout_rx.try_recv() {
-                            if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
-                                return Ok(());
-                            }
-                        }
-                        audit::record(&audit_event_result(
-                            OperationKind::ExecInteractive,
-                            &caller,
-                            route,
-                            gateway_kind,
-                            &execution_id.to_string(),
-                            Some(&request.target),
-                            Some(request.timeout_ms),
-                            "completed",
-                            Some(code),
-                            None,
-                        ));
-                        let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
-                        break;
-                    }
-                }
-            }
-            // Client messages → remote
-            msg = inbound.message() => {
-                match msg {
-                    Ok(Some(message)) => {
-                        match message.request {
-                            Some(proto_rpc::execute_request::Request::StdinData(stdin)) => {
-                                if handle.stdin_tx.send(stdin.data).await.is_err() {
-                                    debug!(execution_id = %execution_id, "stdin_tx closed");
-                                    break;
-                                }
-                            }
-                            Some(proto_rpc::execute_request::Request::WindowResize(resize)) => {
-                                if handle.resize_tx.send((resize.cols, resize.rows)).await.is_err() {
-                                    debug!(execution_id = %execution_id, "resize_tx closed");
-                                }
-                            }
-                            _ => {
-                                // Ignore other message types
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        debug!(execution_id = %execution_id, "client disconnected (interactive)");
-                        abort_interactive_handles(&handle.abort_handles);
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(execution_id = %execution_id, error = %e, "inbound stream error (interactive)");
-                        abort_interactive_handles(&handle.abort_handles);
-                        break;
-                    }
-                }
-            }
-            // Process exit
-            exit_result = &mut handle.exit_rx => {
-                let code = exit_result.unwrap_or(255);
-                info!(execution_id = %execution_id, code, "interactive session exited");
-                // Drain any remaining stdout
-                while let Ok(bytes) = handle.stdout_rx.try_recv() {
-                    if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                audit::record(&audit_event_result(
-                    OperationKind::ExecInteractive,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(request.timeout_ms),
-                    "completed",
-                    Some(code),
-                    None,
-                ));
-                let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
-                break;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Helper functions
-// ---------------------------------------------------------------------------
-
-/// Result of enforcing a review decision.
-enum Enforced {
-    /// Proceed with the operation.
-    Proceed,
-    /// The review requires interactive confirmation; the caller must await it
-    /// (the `reason` has already been surfaced to the user as a review result).
-    Confirm(String),
-    /// The operation was denied; the `reason` has been surfaced to the user.
-    Denied(String),
-}
-
-async fn review_session_request(
-    state: &DaemonState,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    session_kind: SessionKind,
-    command_or_name: &str,
-) -> Result<(), String> {
-    let config = state.config.read().await.clone();
-    let detail = OperationDetail::SessionOp {
-        session_kind,
-        command_or_name,
-    };
-    match run_review(
-        state,
-        &config,
-        OperationKind::Session,
-        caller,
-        route,
-        gateway_kind,
-        None,
-        None,
-        &detail,
-    )
-    .await
-    {
-        Enforced::Proceed => Ok(()),
-        Enforced::Confirm(reason) => Err(format!(
-            "session operation requires confirmation, which this transport cannot provide: {reason}"
-        )),
-        Enforced::Denied(reason) => Err(format!("session operation denied: {reason}")),
-    }
-}
-
-/// Run oversight review for an operation and enforce the resulting action.
-/// Emits the appropriate `ReviewResult` event to the client and records the
-/// review outcome in the audit log. Returns the enforcement result the caller
-/// must obey.
-#[allow(clippy::too_many_arguments)]
-async fn run_review(
-    state: &DaemonState,
-    config: &AppConfig,
-    kind: OperationKind,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    execution_id: Option<&str>,
-    timeout_ms: Option<u64>,
-    detail: &OperationDetail<'_>,
-) -> Enforced {
-    let op_kind_str = kind.as_str();
-    let outcome = state
-        .oversight
-        .review(
-            config,
-            &Operation {
-                kind,
-                route,
-                gateway_kind,
-                caller,
-                detail: *detail,
-                execution_id,
-                timeout_ms,
-            },
-        )
-        .await;
-
-    match outcome {
-        ReviewOutcome::Skipped => Enforced::Proceed,
-        ReviewOutcome::Failed(error) => {
-            warn!(op = op_kind_str, error = %format!("{error:#}"), "review failed");
-            let action = config.review.failure_action;
-            audit::record(&audit_event_review(
-                kind,
-                caller,
-                route,
-                gateway_kind,
-                execution_id,
-                Some(RiskLevel::Dangerous),
-                Some(action),
-                Some(&format!("review failed: {error:#}")),
-            ));
-            match action {
-                ReviewAction::Allow | ReviewAction::Warn => Enforced::Proceed,
-                ReviewAction::Confirm => {
-                    Enforced::Confirm(format!("review service failed: {error:#}"))
-                }
-                ReviewAction::Deny => {
-                    Enforced::Denied(format!("review failed and policy is deny: {error:#}"))
-                }
-            }
-        }
-        ReviewOutcome::Decision(decision) => {
-            run_decision(kind, caller, route, gateway_kind, execution_id, decision)
-        }
-    }
-}
-
-/// Enforce a concrete [`ReviewDecision`]. Shared by exec and copy.
-fn run_decision(
-    kind: OperationKind,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    execution_id: Option<&str>,
-    decision: ReviewDecision,
-) -> Enforced {
-    info!(
-        op = kind.as_str(),
-        risk_level = %decision.risk_level,
-        action = %decision.action,
-        matched_whitelist_reason = decision.matched_whitelist_reason.as_deref().unwrap_or(""),
-        "review completed"
-    );
-    audit::record(&audit_event_review(
+    proto_rpc::GatewayStatus {
+        name,
         kind,
-        caller,
-        route,
-        gateway_kind,
-        execution_id,
-        Some(decision.risk_level),
-        Some(decision.action),
-        Some(&decision.reason),
-    ));
-    match decision.action {
-        ReviewAction::Allow | ReviewAction::Warn => Enforced::Proceed,
-        ReviewAction::Confirm => Enforced::Confirm(decision.reason.clone()),
-        ReviewAction::Deny => Enforced::Denied(decision.reason.clone()),
+        address,
+        sub_status: None,
     }
-}
-
-/// Record an audit "started" event for an operation.
-#[allow(clippy::too_many_arguments)]
-fn audit_started(
-    kind: OperationKind,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    execution_id: &str,
-    target_input: Option<&str>,
-    timeout_ms: Option<u64>,
-    detail: &OperationDetail<'_>,
-) {
-    let mut event = AuditEvent::new(caller.source, kind.as_str(), "started");
-    event.execution_id = Some(execution_id.to_string());
-    event.target_input = target_input.map(str::to_string);
-    event.gateway = Some(route.gateway_name.clone());
-    event.end_target = Some(route.end_target.clone());
-    event.gateway_kind = gateway_kind.map(|k| k.to_string());
-    event.timeout_ms = timeout_ms;
-    fill_caller(&mut event, caller);
-    fill_detail(&mut event, detail);
-    audit::record(&event);
-}
-
-/// Build an audit event for a result (completed/failed/timeout).
-#[allow(clippy::too_many_arguments)]
-fn audit_event_result(
-    kind: OperationKind,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    execution_id: &str,
-    target_input: Option<&str>,
-    timeout_ms: Option<u64>,
-    status: &'static str,
-    exit_code: Option<i32>,
-    error: Option<&str>,
-) -> AuditEvent {
-    let mut event = AuditEvent::new(caller.source, kind.as_str(), status);
-    event.execution_id = Some(execution_id.to_string());
-    event.target_input = target_input.map(str::to_string);
-    event.gateway = Some(route.gateway_name.clone());
-    event.end_target = Some(route.end_target.clone());
-    event.gateway_kind = gateway_kind.map(|k| k.to_string());
-    event.timeout_ms = timeout_ms;
-    event.exit_code = exit_code;
-    event.error = error.map(str::to_string);
-    fill_caller(&mut event, caller);
-    event
-}
-
-/// Build an audit event recording a review decision.
-#[allow(clippy::too_many_arguments)]
-fn audit_event_review(
-    kind: OperationKind,
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    execution_id: Option<&str>,
-    risk: Option<RiskLevel>,
-    action: Option<ReviewAction>,
-    reason: Option<&str>,
-) -> AuditEvent {
-    let mut event = AuditEvent::new(caller.source, kind.as_str(), "reviewed");
-    event.execution_id = execution_id.map(str::to_string);
-    event.gateway = Some(route.gateway_name.clone());
-    event.end_target = Some(route.end_target.clone());
-    event.gateway_kind = gateway_kind.map(|k| k.to_string());
-    event.review_risk = risk.map(|r| r.to_string());
-    event.review_action = action.map(|a| a.to_string());
-    event.review_reason = reason.map(str::to_string);
-    fill_caller(&mut event, caller);
-    event
-}
-
-/// Fill caller-identity fields of an audit event (when enabled).
-fn fill_caller(event: &mut AuditEvent, caller: &Caller) {
-    if !audit::include_identity() {
-        return;
-    }
-    event.caller_source = Some(caller.source.to_string());
-    event.caller_peer = caller.peer_addr.clone();
-    event.caller_ssh_user = caller.ssh_user.clone();
-    event.caller_key_fingerprint = caller.key_fingerprint.clone();
-    event.caller_via_token = Some(caller.via_token);
-}
-
-/// Fill operation-detail fields of an audit event.
-fn fill_detail(event: &mut AuditEvent, detail: &OperationDetail<'_>) {
-    match detail {
-        OperationDetail::Exec {
-            argv,
-            command,
-            interactive,
-            tty,
-            shell,
-            no_shell,
-        } => {
-            event.argv = Some(argv.to_vec());
-            event.command = Some(command.to_string());
-            event.interactive = Some(*interactive);
-            event.tty = Some(*tty);
-            event.shell = Some(*shell);
-            event.no_shell = Some(*no_shell);
-        }
-        OperationDetail::Copy {
-            direction,
-            remote_path,
-            recursive,
-            source_name,
-        } => {
-            event.direction = Some(direction_label(*direction).to_string());
-            event.remote_path = Some(remote_path.to_string());
-            event.recursive = Some(*recursive);
-            event.source_name = Some(source_name.to_string());
-        }
-        OperationDetail::SessionOp {
-            session_kind,
-            command_or_name,
-        } => {
-            event.session_kind = Some(session_kind.as_str().to_string());
-            event.command = Some(command_or_name.to_string());
-        }
-    }
-}
-
-fn direction_label(direction: CopyDirection) -> &'static str {
-    match direction {
-        CopyDirection::Upload => "upload",
-        CopyDirection::Download => "download",
-    }
-}
-
-/// Record an audit event for an inner session/proxy operation (exec/shell/
-/// subsystem). Used by the open_session tunnel (audit-only, no review).
-fn audit_session_op(
-    caller: &Caller,
-    route: &Route,
-    gateway_kind: Option<crate::daemon::gateway::GatewayKind>,
-    target_input: &str,
-    session_kind: SessionKind,
-    command_or_name: &str,
-    status: &'static str,
-) {
-    let mut event = AuditEvent::new(caller.source, OperationKind::Session.as_str(), status);
-    event.execution_id = Some(Uuid::new_v4().to_string());
-    event.target_input = Some(target_input.to_string());
-    event.gateway = Some(route.gateway_name.clone());
-    event.end_target = Some(route.end_target.clone());
-    event.gateway_kind = gateway_kind.map(|k| k.to_string());
-    event.session_kind = Some(session_kind.as_str().to_string());
-    event.command = Some(command_or_name.to_string());
-    fill_caller(&mut event, caller);
-    audit::record(&event);
-}
-
-fn abort_interactive_handles(handles: &[tokio::task::AbortHandle]) {
-    for handle in handles {
-        handle.abort();
-    }
-}
-
-async fn wait_for_confirmation(
-    execution_id: Uuid,
-    inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
-    sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
-    reason: &str,
-) -> Result<()> {
-    send_execute_event(
-        sender,
-        ServerEvent::ConfirmRequired {
-            execution_id,
-            reason: reason.to_string(),
-        },
-    )
-    .await?;
-
-    let Some(message) = inbound.message().await? else {
-        bail!("client disconnected before confirmation");
-    };
-
-    match message.request {
-        Some(proto_rpc::execute_request::Request::Confirm(confirm)) => {
-            let response_id = protocol::parse_execution_id(&confirm.execution_id)?;
-            if response_id == execution_id && confirm.allow {
-                Ok(())
-            } else {
-                bail!("execution not confirmed");
-            }
-        }
-        _ => bail!("unexpected request while awaiting confirmation"),
-    }
-}
-
-/// Await a copy confirmation from the client stream (mirrors
-/// [`wait_for_confirmation`] but for the copy protocol).
-async fn wait_for_copy_confirmation(
-    execution_id: Uuid,
-    inbound: &mut Streaming<proto_rpc::CopyRequest>,
-    sender: &mpsc::Sender<Result<proto_rpc::CopyResponse, Status>>,
-    reason: &str,
-) -> Result<()> {
-    sender
-        .send(Ok(protocol::copy_confirm_required_response(
-            execution_id,
-            reason,
-        )))
-        .await
-        .map_err(|_| anyhow!("copy client stream closed"))?;
-
-    let Some(message) = inbound.message().await? else {
-        bail!("client disconnected before copy confirmation");
-    };
-    match message.request {
-        Some(proto_rpc::copy_request::Request::Confirm(confirm)) => {
-            let response_id = protocol::parse_execution_id(&confirm.execution_id)?;
-            if response_id == execution_id && confirm.allow {
-                Ok(())
-            } else {
-                bail!("copy not confirmed");
-            }
-        }
-        _ => bail!("unexpected request while awaiting copy confirmation"),
-    }
-}
-
-async fn send_execute_event(
-    sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
-    event: ServerEvent,
-) -> Result<()> {
-    sender
-        .send(Ok(protocol::server_event_to_rpc(event)))
-        .await
-        .map_err(|_| anyhow!("client receive stream closed"))?;
-    Ok(())
 }
 
 /// Send a `SessionResponse` over an OpenSession stream. Returns `true` when the
@@ -2832,15 +1696,6 @@ fn try_send_session_error(
             },
         )),
     }));
-}
-
-#[allow(dead_code)] // reused by the TCP control channel in stage 2 (lock-file parent dir).
-async fn ensure_socket_parent(socket_path: &Path) -> Result<()> {
-    let parent = socket_path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid socket path {}", socket_path.display()))?;
-    fs::create_dir_all(parent).await?;
-    Ok(())
 }
 
 async fn shutdown_daemon(state: &DaemonState) -> Result<()> {
@@ -2885,71 +1740,6 @@ fn receiver_map_incoming(
         }
     });
     rx
-}
-
-async fn ensure_remote_parent(config: &crate::config::RemoteServerConfig) -> Result<()> {
-    let host_parent = Path::new(&config.host_key_path)
-        .parent()
-        .ok_or_else(|| anyhow!("invalid host key path {}", config.host_key_path))?;
-    fs::create_dir_all(host_parent).await?;
-    let auth_parent = Path::new(&config.authorized_keys_path)
-        .parent()
-        .ok_or_else(|| {
-            anyhow!(
-                "invalid authorized_keys path {}",
-                config.authorized_keys_path
-            )
-        })?;
-    fs::create_dir_all(auth_parent).await?;
-    Ok(())
-}
-
-async fn ensure_remote_host_key(config: &crate::config::RemoteServerConfig) -> Result<()> {
-    let path = Path::new(&config.host_key_path);
-    if path.exists() {
-        return Ok(());
-    }
-    let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-    let mut key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
-        .context("failed to generate Ed25519 host key")?;
-    key.set_comment("xhod host key");
-    key.write_openssh_file(path, LineEnding::LF)
-        .with_context(|| format!("failed to write host key {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to set permissions on {}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Atomically writes the current in-memory config to disk using a temp file + rename.
-async fn atomic_write_config(state: &DaemonState) -> Result<()> {
-    let config = state.config.read().await.clone();
-    let toml_str = toml::to_string_pretty(&config).context("failed to serialize config to TOML")?;
-
-    let config_path = &state.config_path;
-    let parent = config_path
-        .parent()
-        .ok_or_else(|| anyhow!("config path has no parent directory"))?;
-
-    // Write to a temp file in the same directory (same filesystem for atomic rename)
-    let tmp_path = parent.join(format!(".config.toml.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, toml_str.as_bytes())
-        .await
-        .with_context(|| format!("failed to write temp config {}", tmp_path.display()))?;
-
-    // Atomic rename
-    fs::rename(&tmp_path, config_path).await.with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            tmp_path.display(),
-            config_path.display()
-        )
-    })?;
-
-    info!(config_path = %config_path.display(), "config written atomically");
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2998,7 +1788,7 @@ pub mod test_support {
         let state = DaemonState {
             config_path,
             config,
-            gateways,
+            gateways: Arc::new(RwLock::new(gateways)),
             oversight: Oversight::disabled(),
             shutdown_tx,
             origin: DaemonOrigin::External,
@@ -3109,7 +1899,7 @@ mod list_servers_loop_tests {
         DaemonState {
             config_path: server_toml_path.with_file_name("config.toml"),
             config: config_arc,
-            gateways,
+            gateways: Arc::new(RwLock::new(gateways)),
             oversight: Oversight::disabled(),
             shutdown_tx,
             origin: DaemonOrigin::External,
@@ -3333,7 +2123,10 @@ mod list_servers_loop_tests {
             _argv: &[String],
             _shell: &str,
             _no_shell: bool,
-        ) -> Result<(Box<dyn session::TargetSession>, String), gateway::GatewayError> {
+            _shell_command: bool,
+            _allocate_pty: bool,
+        ) -> Result<(Box<dyn session::TargetSession>, shell::SessionExecSpec), gateway::GatewayError>
+        {
             unimplemented!("not needed for trust forwarding tests")
         }
 

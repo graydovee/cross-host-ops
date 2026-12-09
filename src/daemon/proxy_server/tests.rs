@@ -104,7 +104,15 @@ impl Gateway for MockGateway {
         _: &[String],
         _: &str,
         _: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        _: bool,
+        _: bool,
+    ) -> Result<
+        (
+            Box<dyn TargetSession>,
+            crate::daemon::shell::SessionExecSpec,
+        ),
+        GatewayError,
+    > {
         unreachable!("proxy must use open_session")
     }
     async fn open_session(&self, _: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
@@ -148,6 +156,19 @@ impl TargetSession for MockSession {
                     }
                     SessionCommand::Exec { command, reply } => {
                         backend.record(format!("exec:{command}"));
+                        Some(reply)
+                    }
+                    SessionCommand::ExecDirect { argv, reply } => {
+                        backend.record(format!("exec_direct:{}", argv.join(" ")));
+                        Some(reply)
+                    }
+                    SessionCommand::ExecShell {
+                        shell,
+                        flag,
+                        command,
+                        reply,
+                    } => {
+                        backend.record(format!("exec_shell:{shell} {flag} {command}"));
                         Some(reply)
                     }
                     SessionCommand::Shell { reply } => {
@@ -243,7 +264,10 @@ impl Harness {
             let state = DaemonState {
                 config_path: dir.path().join("config.toml"),
                 config: Arc::new(tokio::sync::RwLock::new(config)),
-                gateways: vec![("backend".to_string(), Arc::new(MockGateway(backend)))],
+                gateways: std::sync::Arc::new(tokio::sync::RwLock::new(vec![(
+                    "backend".to_string(),
+                    Arc::new(MockGateway(backend)),
+                )])),
                 oversight: Oversight::disabled(),
                 shutdown_tx,
                 origin: DaemonOrigin::External,

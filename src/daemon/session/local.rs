@@ -240,15 +240,7 @@ fn sftp_server_exe_name() -> &'static str {
 /// Git-Bash environment may set `SHELL` to bash.exe, in which case `-c` still
 /// applies. `SessionCommand::Exec` wraps a command as `[shell, flag, command]`.
 fn shell_exec_flag(shell: &str) -> &'static str {
-    // Lowercase the basename for matching (via the unified filepath helper).
-    let lower = shell.to_ascii_lowercase();
-    let basename = crate::filepath::quote::shell_basename(&lower);
-    if basename == "cmd.exe" || basename == "cmd" || basename.starts_with("powershell") {
-        "/c"
-    } else {
-        // sh, bash, zsh, fish, etc. all take -c.
-        "-c"
-    }
+    crate::daemon::shell::shell_flags(shell, false)
 }
 
 // -----------------------------------------------------------------------
@@ -286,18 +278,22 @@ impl WriteSide {
                 // the consumer is momentarily slow) those tasks park forever,
                 // eating blocking-pool threads one per keystroke until the
                 // daemon wedges.
-                loop {
+                let mut offset = 0;
+                while offset < data.len() {
                     let mut guard = match fd.writable().await {
                         Ok(g) => g,
                         Err(_) => return,
                     };
                     match guard.try_io(|inner| {
-                        <&std::fs::File as std::io::Write>::write(&mut { &inner.get_ref() }, data)
+                        <&std::fs::File as std::io::Write>::write(
+                            &mut { &inner.get_ref() },
+                            &data[offset..],
+                        )
                     }) {
-                        Ok(Ok(n)) if n == data.len() => break,
-                        Ok(_) => break, // partial write on pty is not expected; drop remainder like old behavior
-                        Err(_would_block) => continue,
+                        Ok(Ok(0)) => return,
+                        Ok(Ok(n)) => offset += n,
                         Ok(Err(_)) => return,
+                        Err(_would_block) => continue,
                     }
                 }
             }
@@ -409,6 +405,39 @@ async fn driver(
                         Err(e) => { let _ = reply.send(Err(e)); }
                     }
                 }
+                Some(SessionCommand::ExecDirect { argv, reply }) => {
+                    if backend.is_some() {
+                        let _ = reply.send(Err(anyhow::anyhow!("session already running")));
+                        continue;
+                    }
+                    if argv.is_empty() {
+                        let _ = reply.send(Err(anyhow::anyhow!("empty argv")));
+                        continue;
+                    }
+                    match spawn(&pty, &env, &argv, &workdir, &events_tx).await {
+                        Ok(b) => {
+                            backend = Some(b);
+                            flush_pending_stdin(&mut backend, &mut pending_stdin, &mut pending_eof).await;
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(e) => { let _ = reply.send(Err(e)); }
+                    }
+                }
+                Some(SessionCommand::ExecShell { shell: exec_shell, flag, command, reply }) => {
+                    if backend.is_some() {
+                        let _ = reply.send(Err(anyhow::anyhow!("session already running")));
+                        continue;
+                    }
+                    let argv = vec![exec_shell, flag, command];
+                    match spawn(&pty, &env, &argv, &workdir, &events_tx).await {
+                        Ok(b) => {
+                            backend = Some(b);
+                            flush_pending_stdin(&mut backend, &mut pending_stdin, &mut pending_eof).await;
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(e) => { let _ = reply.send(Err(e)); }
+                    }
+                }
                 Some(SessionCommand::Shell { reply }) => {
                     if backend.is_some() {
                         let _ = reply.send(Err(anyhow::anyhow!("session already running")));
@@ -470,7 +499,12 @@ async fn driver(
                         pending_stdin.push_back(bytes);
                     }
                 }
-                None => break,
+                None => {
+                    if let Some(b) = backend.take() {
+                        terminate_backend_pid(b.pid);
+                    }
+                    break;
+                }
             },
         }
     }
@@ -514,11 +548,12 @@ async fn spawn_pty(
         pty_resize(slave.as_raw_fd(), cols, rows);
     }
     // Keep a duplicate of the master fd for the backend (resize/signal); the
-    // originals move into the read/write tokio Files.
+    // originals move into AsyncFd read/write handles.
     let resize_fd = dup_fd(&master)?;
     let read_fd = dup_fd(&master)?;
-    let master_read = tokio::fs::File::from_std(std::fs::File::from(read_fd));
-    // AsyncFd gives real readiness-driven writes (see WriteSide::write).
+    set_nonblocking(master.as_raw_fd())?;
+    let master_read =
+        std::sync::Arc::new(tokio::io::unix::AsyncFd::new(std::fs::File::from(read_fd))?);
     let master_write =
         std::sync::Arc::new(tokio::io::unix::AsyncFd::new(std::fs::File::from(master))?);
 
@@ -551,8 +586,8 @@ async fn spawn_pty(
     }
     let child = cmd.spawn()?;
     let pid = child.id().unwrap_or(0);
-    spawn_pty_reader(master_read, events_tx.clone());
-    spawn_waiter(child, events_tx.clone());
+    let pty_reader = spawn_pty_reader_asyncfd(master_read, events_tx.clone());
+    spawn_waiter(child, vec![pty_reader], events_tx.clone());
     Ok(Backend {
         write: WriteSide::Pty(master_write),
         pty: Some(Box::new(UnixPtyBackend { fd: resize_fd, pid })),
@@ -908,15 +943,16 @@ async fn spawn(
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
+        let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            spawn_pipe_reader(stdout, events_tx.clone(), false);
+            readers.push(spawn_pipe_reader(stdout, events_tx.clone(), false));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_pipe_reader(stderr, events_tx.clone(), true);
+            readers.push(spawn_pipe_reader(stderr, events_tx.clone(), true));
         }
         let pid = child.id().unwrap_or(0);
         let stdin = child.stdin.take();
-        spawn_waiter(child, events_tx.clone());
+        spawn_waiter(child, readers, events_tx.clone());
         Ok(Backend {
             write: WriteSide::Pipe(stdin),
             pty: None,
@@ -934,12 +970,13 @@ async fn spawn_sftp(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
+    let mut readers = Vec::new();
     if let Some(stdout) = cmd.stdout.take() {
-        spawn_pipe_reader(stdout, events_tx.clone(), false);
+        readers.push(spawn_pipe_reader(stdout, events_tx.clone(), false));
     }
     let pid = cmd.id().unwrap_or(0);
     let stdin = cmd.stdin.take();
-    spawn_waiter(cmd, events_tx.clone());
+    spawn_waiter(cmd, readers, events_tx.clone());
     Ok(Backend {
         write: WriteSide::Pipe(stdin),
         pty: None,
@@ -947,7 +984,69 @@ async fn spawn_sftp(
     })
 }
 
-fn spawn_pty_reader(mut read: tokio::fs::File, events_tx: mpsc::UnboundedSender<SessionEvent>) {
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn terminate_backend_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pgid = -(pid as libc::pid_t);
+        if libc::kill(pgid, libc::SIGTERM) != 0 {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_pty_reader_asyncfd(
+    fd: std::sync::Arc<tokio::io::unix::AsyncFd<std::fs::File>>,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let mut guard = match fd.readable().await {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            match guard.try_io(|inner| {
+                <&std::fs::File as std::io::Read>::read(&mut { &inner.get_ref() }, &mut buf)
+            }) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if events_tx
+                        .send(SessionEvent::Stdout(buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_would_block) => continue,
+            }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn spawn_pty_reader(
+    mut read: tokio::fs::File,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
         loop {
@@ -964,14 +1063,14 @@ fn spawn_pty_reader(mut read: tokio::fs::File, events_tx: mpsc::UnboundedSender<
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 fn spawn_pipe_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut stream: R,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
     is_stderr: bool,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
         loop {
@@ -990,13 +1089,47 @@ fn spawn_pipe_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
-fn spawn_waiter(mut child: Child, events_tx: mpsc::UnboundedSender<SessionEvent>) {
+fn spawn_waiter(
+    mut child: Child,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
     tokio::spawn(async move {
-        let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
-        let _ = events_tx.send(SessionEvent::ExitStatus(code));
+        let status = child.wait().await.ok();
+        // Drain stdout/stderr readers before emitting ExitStatus so fast
+        // commands never have trailing output truncated.
+        let drain_all = async {
+            for reader in readers {
+                let _ = reader.await;
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), drain_all).await;
+
+        match status {
+            Some(s) => {
+                if let Some(code) = s.code() {
+                    let _ = events_tx.send(SessionEvent::ExitStatus(code));
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = s.signal() {
+                            let _ = events_tx.send(SessionEvent::ExitSignal(format!("SIG{sig}")));
+                        } else {
+                            let _ = events_tx.send(SessionEvent::ExitStatus(1));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = events_tx.send(SessionEvent::ExitStatus(1));
+                }
+            }
+            None => {
+                let _ = events_tx.send(SessionEvent::ExitStatus(1));
+            }
+        }
         let _ = events_tx.send(SessionEvent::Eof);
     });
 }
@@ -1122,7 +1255,9 @@ mod deadlock_tests {
             Box::new(LocalSession::new("/bin/sh".to_string(), None, None));
         let handle = tokio::spawn(super::super::drive_exec(
             sess,
-            "echo alive-during-flood; exit 9".to_string(),
+            crate::daemon::shell::SessionExecSpec::Command(
+                "echo alive-during-flood; exit 9".to_string(),
+            ),
             false,
             0,
             0,
@@ -1167,8 +1302,8 @@ mod deadlock_tests {
         assert_eq!(shell_exec_flag("zsh"), "-c");
         assert_eq!(shell_exec_flag(r"C:\Windows\System32\cmd.exe"), "/c");
         assert_eq!(shell_exec_flag("cmd.exe"), "/c");
-        assert_eq!(shell_exec_flag("powershell"), "/c");
-        assert_eq!(shell_exec_flag("powershell.exe"), "/c");
+        assert_eq!(shell_exec_flag("powershell"), "-Command");
+        assert_eq!(shell_exec_flag("powershell.exe"), "-Command");
         // Case-insensitive on the basename.
         assert_eq!(shell_exec_flag("CMD.EXE"), "/c");
     }

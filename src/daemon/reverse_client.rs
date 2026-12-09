@@ -92,7 +92,13 @@ pub async fn run_reverse_proxy_client(
     info!(node = %node_name, "reverse proxy client starting");
 
     loop {
-        let connect_result = connect_and_serve(&config, &state).await;
+        let connect_result = tokio::select! {
+            res = connect_and_serve(&config, &state) => res,
+            _ = &mut shutdown_rx => {
+                info!(node = %node_name, "reverse proxy client shutting down");
+                return;
+            }
+        };
 
         match &connect_result {
             Ok(()) => info!(node = %node_name, "reverse proxy connection closed"),
@@ -122,7 +128,10 @@ async fn connect_and_serve(config: &ReverseProxyClientConfig, state: &DaemonStat
     let (identity_file, _known_hosts_path) =
         normalize_paths(Some(&config.identity_file), Some(&config.known_hosts_path))
             .map_err(|e| anyhow!("failed to normalize paths: {}", e))?;
-    let host_key_policy = state.config.read().await.ssh.host_key_policy;
+    let (host_key_policy, connect_timeout) = {
+        let cfg = state.config.read().await;
+        (cfg.ssh.host_key_policy, cfg.ssh.connect_timeout)
+    };
 
     info!(
         host = %target.host,
@@ -138,18 +147,22 @@ async fn connect_and_serve(config: &ReverseProxyClientConfig, state: &DaemonStat
     ssh_config.keepalive_interval = Some(config.keepalive_interval);
     let ssh_config = Arc::new(ssh_config);
     let rejection = new_shared_rejection();
-    let mut handle = client::connect(
-        ssh_config,
-        (target.host.as_str(), target.port),
-        ClientHandler::with_policy(
-            &target.host,
-            target.port,
-            &_known_hosts_path,
-            host_key_policy,
-            rejection.clone(),
+    let mut handle = tokio::time::timeout(
+        connect_timeout,
+        client::connect(
+            ssh_config,
+            (target.host.as_str(), target.port),
+            ClientHandler::with_policy(
+                &target.host,
+                target.port,
+                &_known_hosts_path,
+                host_key_policy,
+                rejection.clone(),
+            ),
         ),
     )
     .await
+    .map_err(|_| anyhow!("SSH connection timed out after {:?}", connect_timeout))?
     .map_err(
         |e| match rejection.lock().expect("host key mutex poisoned").take() {
             Some(rejection) => anyhow!(
@@ -232,10 +245,17 @@ async fn connect_and_serve(config: &ReverseProxyClientConfig, state: &DaemonStat
     let _ = bridge.await;
     drop(stream_tx); // stream ends → serve_with_incoming returns
 
-    server_task
-        .await
-        .map_err(|e| anyhow!("server task panicked: {}", e))?
-        .map_err(|e| anyhow!("gRPC server: {}", e))?;
+    let server_abort = server_task.abort_handle();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await {
+        Ok(res) => {
+            res.map_err(|e| anyhow!("server task panicked: {}", e))?
+                .map_err(|e| anyhow!("gRPC server: {}", e))?;
+        }
+        Err(_) => {
+            server_abort.abort();
+            warn!(node = %config.node_name, "reverse proxy gRPC server shutdown timed out; aborted");
+        }
+    }
 
     info!(node = %config.node_name, "gRPC connection closed");
     Ok(())

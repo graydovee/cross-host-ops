@@ -19,6 +19,7 @@
 
 ## latest
 
+- 2026-12-08 [bug] Fixed spurious `bash: cannot set terminal process group` warnings and multi-layer shell wrapping in `xho exec` (with `ssh.tty` defaulting to `false`), moved proxy oversight review before remote execution, and fixed session, pool, and hot-reload reliability issues.
 - 2026-12-08 [bug] Inventory targets now get a working host-key trust flow under the new `[ssh] host_key_policy` (default `ask`: confirm the fingerprint once, then it is recorded), and refusals exit 126 with the exact trust command instead of a retriable transport error.
 - 2026-12-08 [feat] `xho host trust <target>` inspects or records a target's SSH host key (`--fingerprint` to pin, `--replace` after a verified key change), working through gateways and reverse proxies.
 

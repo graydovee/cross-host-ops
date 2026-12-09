@@ -12,13 +12,13 @@
 // `next_event` pulls from the active backend.
 
 use anyhow::Result;
-use async_trait::async_trait;
-use russh::Pty;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::daemon::jumpserver_engine::{PtyShell, make_marker};
 
-use super::{SessionEvent, SessionStream, SessionWriter, TargetSession, unsupported};
+use super::{
+    SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession, unsupported,
+};
 
 /// Shell snippet that locates `sftp-server`, switches the PTY to raw mode, and
 /// execs the server so SFTP framing passes through untranslated.
@@ -129,21 +129,115 @@ impl JumpserverSession {
     }
 }
 
-#[async_trait]
 impl TargetSession for JumpserverSession {
     fn split(self: Box<Self>) -> (SessionWriter, SessionStream) {
-        // The jumpserver session is a state machine rather than a
-        // channel-driven driver; adapt it behind the split interface.
-        super::adapt_split(self)
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        tokio::spawn(run_jumpserver_driver(*self, cmd_rx, events_tx));
+        (
+            SessionWriter { tx: cmd_tx },
+            SessionStream { rx: events_rx },
+        )
     }
+}
 
-    async fn request_pty(
-        &mut self,
-        _term: &str,
-        cols: u32,
-        rows: u32,
-        _modes: &[(Pty, u32)],
-    ) -> Result<()> {
+async fn run_jumpserver_driver(
+    mut sess: JumpserverSession,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let mut cmd_closed = false;
+    let mut pending_stdin: std::collections::VecDeque<Vec<u8>> = Default::default();
+    let mut pending_eof = false;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv(), if !cmd_closed => match cmd {
+                Some(SessionCommand::Pty { cols, rows, reply, .. }) => {
+                    let _ = reply.send(sess.request_pty(cols, rows).await);
+                }
+                Some(SessionCommand::Env { reply, .. }) => {
+                    let _ = reply.send(Err(unsupported("jumpserver set_env")));
+                }
+                Some(SessionCommand::Exec { command, reply }) => {
+                    let res = sess.exec(&command).await;
+                    if res.is_ok() {
+                        flush_js_pending(&mut sess, &mut pending_stdin, &mut pending_eof).await;
+                    }
+                    let _ = reply.send(res);
+                }
+                Some(SessionCommand::ExecDirect { reply, .. })
+                | Some(SessionCommand::ExecShell { reply, .. }) => {
+                    let _ = reply.send(Err(unsupported("direct/shell argv exec")));
+                }
+                Some(SessionCommand::Shell { reply }) => {
+                    let res = sess.shell().await;
+                    if res.is_ok() {
+                        flush_js_pending(&mut sess, &mut pending_stdin, &mut pending_eof).await;
+                    }
+                    let _ = reply.send(res);
+                }
+                Some(SessionCommand::Subsystem { name, reply }) => {
+                    let res = sess.subsystem(&name).await;
+                    if res.is_ok() {
+                        flush_js_pending(&mut sess, &mut pending_stdin, &mut pending_eof).await;
+                    }
+                    let _ = reply.send(res);
+                }
+                Some(SessionCommand::Resize { cols, rows }) => {
+                    let _ = sess.window_change(cols, rows).await;
+                }
+                Some(SessionCommand::Signal { .. }) => {}
+                Some(SessionCommand::Data { bytes }) => {
+                    if matches!(sess.backend, Backend::None) {
+                        pending_stdin.push_back(bytes);
+                    } else {
+                        let _ = sess.write_stdin(&bytes).await;
+                    }
+                }
+                Some(SessionCommand::Eof) => {
+                    if matches!(sess.backend, Backend::None) {
+                        pending_eof = true;
+                    } else {
+                        let _ = sess.eof().await;
+                    }
+                }
+                None => {
+                    cmd_closed = true;
+                    if matches!(sess.backend, Backend::None) {
+                        break;
+                    }
+                    let _ = sess.eof().await;
+                }
+            },
+            ev = sess.next_event() => match ev {
+                Some(e) => {
+                    if events_tx.send(e).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+}
+
+async fn flush_js_pending(
+    sess: &mut JumpserverSession,
+    pending_stdin: &mut std::collections::VecDeque<Vec<u8>>,
+    pending_eof: &mut bool,
+) {
+    while let Some(bytes) = pending_stdin.pop_front() {
+        let _ = sess.write_stdin(&bytes).await;
+    }
+    if *pending_eof {
+        let _ = sess.eof().await;
+        *pending_eof = false;
+    }
+}
+
+impl JumpserverSession {
+    async fn request_pty(&mut self, cols: u32, rows: u32) -> Result<()> {
         if cols > 0 {
             self.cols = cols;
         }
@@ -151,10 +245,6 @@ impl TargetSession for JumpserverSession {
             self.rows = rows;
         }
         self.pty_requested = true;
-        Ok(())
-    }
-
-    async fn set_env(&mut self, _key: &str, _value: &str) -> Result<()> {
         Ok(())
     }
 
@@ -222,7 +312,7 @@ impl TargetSession for JumpserverSession {
                 // bastion PTY. printf avoids heredoc's secondary prompt (PS2).
                 use base64::Engine;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&stdin_data);
-                let piped = format!("printf '%s' '{}' | base64 -d | {}", encoded, command);
+                let piped = format!("printf '%s' '{}' | base64 -d | {{ {}; }}", encoded, command);
                 match shell.run_command_plain(&piped, &stdout_tx).await {
                     Ok(code) => {
                         if let Some(f) = return_fn {
@@ -245,6 +335,11 @@ impl TargetSession for JumpserverSession {
     }
 
     async fn shell(&mut self) -> Result<()> {
+        if let Some(shell) = self.shell.as_mut() {
+            if self.pty_requested || (self.cols > 0 && self.rows > 0) {
+                shell.window_change(self.cols, self.rows).await;
+            }
+        }
         self.start_raw(None)
     }
 
@@ -276,10 +371,6 @@ impl TargetSession for JumpserverSession {
                 }
             }
         }
-        Ok(())
-    }
-
-    async fn signal(&mut self, _signal: &str) -> Result<()> {
         Ok(())
     }
 

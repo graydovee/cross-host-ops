@@ -10,10 +10,10 @@
 // conflict) and is driven through control/stdin channels; trait methods send a
 // control message and await the result.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use russh::Channel;
@@ -30,14 +30,15 @@ use crate::daemon::gateway::auth::{SharedHostKeyRejection, new_shared_rejection,
 
 use super::{SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession};
 
-/// Sentinel value meaning "no exit status captured yet".
-pub(crate) const NO_EXIT: u32 = u32::MAX;
+/// Per-channel exit codes captured by [`ClientHandler`] (reliable fallback when
+/// `channel.wait()` drops `ExitStatus` due to buffer pressure, isolated per
+/// `ChannelId` so concurrent sessions on a pooled SSH connection never race).
+pub(crate) type ChannelExitMap = Arc<Mutex<HashMap<ChannelId, u32>>>;
 
 /// Open+authenticate a russh client handle for a direct SSH target.
 ///
-/// Returns the handle plus a shared exit-code cell that the client
-/// [`ClientHandler`] populates via the `exit_status` callback (a reliable
-/// fallback when `channel.wait()` drops `ExitStatus` due to buffer pressure).
+/// Returns the handle plus a per-channel exit-code map that [`ClientHandler`]
+/// populates via the `exit_status` / `exit_signal` callbacks.
 pub(crate) async fn connect_authenticated(
     host: &str,
     port: u16,
@@ -45,11 +46,11 @@ pub(crate) async fn connect_authenticated(
     auth: &DirectAuth,
     config: &AppConfig,
     known_hosts_path: &std::path::Path,
-) -> Result<(client::Handle<ClientHandler>, Arc<AtomicU32>)> {
-    let exit_code = Arc::new(AtomicU32::new(NO_EXIT));
+) -> Result<(client::Handle<ClientHandler>, ChannelExitMap)> {
+    let exit_codes = Arc::new(Mutex::new(HashMap::new()));
     let rejection = new_shared_rejection();
     let handler = ClientHandler {
-        exit_code: exit_code.clone(),
+        exit_codes: exit_codes.clone(),
         host: host.to_string(),
         port,
         known_hosts_path: known_hosts_path.to_path_buf(),
@@ -68,14 +69,13 @@ pub(crate) async fn connect_authenticated(
             anyhow::bail!("direct SSH requires key or password auth");
         }
     }
-    Ok((handle, exit_code))
+    Ok((handle, exit_codes))
 }
 
 /// russh client handler enforcing the configured host-key policy and
-/// capturing the remote process's exit status in a shared atomic (reliable
-/// fallback when `channel.wait()` drops `ExitStatus`).
+/// capturing each channel's exit status.
 pub(crate) struct ClientHandler {
-    exit_code: Arc<AtomicU32>,
+    exit_codes: ChannelExitMap,
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
@@ -107,24 +107,28 @@ impl client::Handler for ClientHandler {
 
     async fn exit_status(
         &mut self,
-        _channel: ChannelId,
+        channel: ChannelId,
         exit_status: u32,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
-        self.exit_code.store(exit_status, Ordering::Relaxed);
+        if let Ok(mut map) = self.exit_codes.lock() {
+            map.insert(channel, exit_status);
+        }
         Ok(())
     }
 
     async fn exit_signal(
         &mut self,
-        _channel: ChannelId,
+        channel: ChannelId,
         _signal_name: Sig,
         _core_dumped: bool,
         _error_message: &str,
         _lang_tag: &str,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
-        self.exit_code.store(255, Ordering::Relaxed);
+        if let Ok(mut map) = self.exit_codes.lock() {
+            map.insert(channel, 255);
+        }
         Ok(())
     }
 }
@@ -202,17 +206,18 @@ pub(crate) struct DirectSshSession {
 }
 
 impl DirectSshSession {
-    /// Wrap a channel opened on a *pooled* handle. `exit_code` is reset to
-    /// `NO_EXIT` (the handle is reused across execs, so a stale code from a
-    /// prior exec must not leak). `on_done` is invoked after both driver
-    /// tasks terminate — the gateway uses it to return or discard the handle
-    /// lease.
+    /// Wrap a channel opened on a *pooled* handle. `on_done` is invoked after
+    /// both driver tasks terminate — the gateway uses it to return or discard
+    /// the handle lease.
     pub(crate) fn new(
         channel: Channel<client::Msg>,
-        exit_code: Arc<AtomicU32>,
+        exit_codes: ChannelExitMap,
         on_done: Box<dyn FnOnce() + Send>,
     ) -> Self {
-        exit_code.store(NO_EXIT, Ordering::Relaxed);
+        let channel_id = channel.id();
+        if let Ok(mut map) = exit_codes.lock() {
+            map.remove(&channel_id);
+        }
         // Commands and stdin payload deliberately share ONE ordered channel:
         // the API contract is "start before data, data before eof". Two
         // separate channels consumed by `select!` reorder messages at random —
@@ -223,7 +228,7 @@ impl DirectSshSession {
 
         let (read_half, write_half) = channel.split();
         let writer = tokio::spawn(write_driver(write_half, cmd_rx));
-        let reader = tokio::spawn(read_driver(read_half, events_tx, exit_code));
+        let reader = tokio::spawn(read_driver(read_half, events_tx, exit_codes, channel_id));
         tokio::spawn(async move {
             let _ = writer.await;
             let _ = reader.await;
@@ -251,7 +256,7 @@ impl TargetSession for DirectSshSession {
 /// reading stdin) pauses stdin only — the read driver keeps consuming output,
 /// which is exactly what lets the peer eventually resume.
 async fn write_driver(
-    mut write_half: russh::ChannelWriteHalf<client::Msg>,
+    write_half: russh::ChannelWriteHalf<client::Msg>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
 ) {
     let mut stdin_open = true;
@@ -276,6 +281,9 @@ async fn write_driver(
             SessionCommand::Exec { command, reply } => {
                 let r = write_half.exec(true, command).await;
                 let _ = reply.send(r.map_err(Into::into));
+            }
+            SessionCommand::ExecDirect { reply, .. } | SessionCommand::ExecShell { reply, .. } => {
+                let _ = reply.send(Err(super::unsupported("direct/shell argv exec")));
             }
             SessionCommand::Shell { reply } => {
                 let r = write_half.request_shell(true).await;
@@ -310,7 +318,8 @@ async fn write_driver(
 async fn read_driver(
     mut read_half: russh::ChannelReadHalf,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
-    exit_code: Arc<AtomicU32>,
+    exit_codes: ChannelExitMap,
+    channel_id: ChannelId,
 ) {
     let mut exit_sent = false;
     while let Some(msg) = read_half.wait().await {
@@ -333,27 +342,23 @@ async fn read_driver(
                 exit_sent = true;
                 let _ = events_tx.send(SessionEvent::ExitSignal(format!("{signal_name:?}")));
             }
-            ChannelMsg::Eof | ChannelMsg::Close => {
-                // ExitStatus may have been dropped by russh's bounded channel
-                // receiver. Fall back to the Handler callback's captured code.
-                if !exit_sent {
-                    let code = exit_code.load(Ordering::Relaxed);
-                    if code != NO_EXIT {
-                        let _ = events_tx.send(SessionEvent::ExitStatus(code as i32));
-                    } else {
-                        let _ = events_tx.send(SessionEvent::Eof);
-                    }
-                }
+            ChannelMsg::Eof => {
+                // Per RFC 4254, SSH_MSG_CHANNEL_EOF often precedes exit-status
+                // and SSH_MSG_CHANNEL_CLOSE. Keep reading until Close.
+                let _ = events_tx.send(SessionEvent::Eof);
+            }
+            ChannelMsg::Close => {
                 break;
             }
             _ => {}
         }
     }
+    let captured = exit_codes
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&channel_id));
     if !exit_sent {
-        // wait() returned None (channel closed without Eof/Close) — still
-        // resolve the session with the best exit info we have.
-        let code = exit_code.load(Ordering::Relaxed);
-        if code != NO_EXIT {
+        if let Some(code) = captured {
             let _ = events_tx.send(SessionEvent::ExitStatus(code as i32));
         } else {
             let _ = events_tx.send(SessionEvent::Eof);

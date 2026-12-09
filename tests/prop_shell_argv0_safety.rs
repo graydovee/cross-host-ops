@@ -76,7 +76,7 @@ proptest! {
         argv in arb_argv(),
         shell in arb_shell(),
     ) {
-        let result = build_final_command(&argv, shell);
+        let result = build_final_command(&argv, shell, false, true);
         let expected_prefix = match shell {
             "bash" | "zsh" => format!("{} -ic '", shell),
             _ => format!("{} -c '", shell),

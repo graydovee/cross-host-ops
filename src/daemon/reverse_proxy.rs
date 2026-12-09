@@ -23,7 +23,6 @@ use crate::daemon::gateway::{Capabilities, Gateway, GatewayError, GatewayKind};
 use crate::daemon::rpc::prefix_source;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::tunnel::TunneledSession;
-use crate::daemon::shell::build_remote_command;
 use crate::daemon::ssh_server::ReverseProxyHandshake;
 use crate::protocol::{self, ServerListRow, rpc};
 use crate::types::ServerListSource;
@@ -366,9 +365,7 @@ fn create_grpc_client_over_stream(
 /// instead of attempting to reconnect.
 pub struct ReverseProxyGateway {
     name: String,
-    /// The pre-established gRPC client. Wrapped in a mutex so it can be
-    /// taken/cloned for each operation.
-    client: tokio::sync::Mutex<rpc::xho_rpc_client::XhoRpcClient<Channel>>,
+    client: rpc::xho_rpc_client::XhoRpcClient<Channel>,
     registry: Arc<ReverseProxyRegistry>,
 }
 
@@ -380,7 +377,7 @@ impl ReverseProxyGateway {
     ) -> Self {
         Self {
             name,
-            client: tokio::sync::Mutex::new(client),
+            client,
             registry,
         }
     }
@@ -406,21 +403,35 @@ impl Gateway for ReverseProxyGateway {
         argv: &[String],
         shell: &str,
         no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
-        let client = (*self.client.lock().await).clone();
-        let command = build_remote_command(argv);
+        shell_command: bool,
+        allocate_pty: bool,
+    ) -> Result<
+        (
+            Box<dyn TargetSession>,
+            crate::daemon::shell::SessionExecSpec,
+        ),
+        GatewayError,
+    > {
+        let client = self.client.clone();
+        let command =
+            crate::daemon::shell::build_final_command(argv, "", shell_command, allocate_pty);
         let session = Box::new(TunneledSession::new_with_exec(
             client,
             target.to_string(),
             argv.to_vec(),
             shell.to_string(),
             no_shell,
+            shell_command,
+            allocate_pty,
         )) as Box<dyn TargetSession>;
-        Ok((session, command))
+        Ok((
+            session,
+            crate::daemon::shell::SessionExecSpec::Command(command),
+        ))
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
-        let client = (*self.client.lock().await).clone();
+        let client = self.client.clone();
         Ok(Box::new(TunneledSession::new(client, target.to_string())) as Box<dyn TargetSession>)
     }
 
@@ -433,10 +444,7 @@ impl Gateway for ReverseProxyGateway {
         &self,
         _options: super::gateway::ListServersOptions,
     ) -> Result<Vec<ServerListRow>, GatewayError> {
-        let mut client = {
-            let guard = self.client.lock().await;
-            (*guard).clone()
-        };
+        let mut client = self.client.clone();
 
         // Always mark outgoing list_servers RPCs with xho-no-recurse so the
         // reverse-proxied peer skips its forward XhodGateways and cannot
@@ -446,11 +454,16 @@ impl Gateway for ReverseProxyGateway {
             .metadata_mut()
             .insert("xho-no-recurse", "true".parse().unwrap());
 
-        let response = client
-            .list_servers(request)
-            .await
-            .map_err(|e| GatewayError::transport(anyhow!("list_servers RPC failed: {}", e)))?
-            .into_inner();
+        let response = match client.list_servers(request).await {
+            Ok(resp) => resp.into_inner(),
+            Err(e) => {
+                self.registry.unregister(&self.name).await;
+                return Err(GatewayError::transport(anyhow!(
+                    "list_servers RPC failed: {}",
+                    e
+                )));
+            }
+        };
 
         // Prefer merged.rows if available and non-empty.
         if let Some(ref merged) = response.merged {
@@ -495,8 +508,8 @@ impl Gateway for ReverseProxyGateway {
     ) -> Result<crate::protocol::TrustOutcome, GatewayError> {
         // Always forward: the node daemon opens every outbound connection,
         // including its own control-plane dial to the hub.
-        let mut client = (*self.client.lock().await).clone();
-        let response = client
+        let mut client = self.client.clone();
+        let response = match client
             .trust_host_key(protocol::rpc::TrustHostKeyRequest {
                 target: target.to_string(),
                 fingerprint: request.fingerprint.unwrap_or_default(),
@@ -504,16 +517,21 @@ impl Gateway for ReverseProxyGateway {
                 replace: request.replace,
             })
             .await
-            .map_err(|status| {
-                if status.code() == tonic::Code::Unimplemented {
-                    GatewayError::unsupported(anyhow!(
-                        "reverse proxy node does not support host-key trust; upgrade it"
-                    ))
-                } else {
-                    GatewayError::transport(anyhow!("trust_host_key RPC failed: {}", status))
-                }
-            })?
-            .into_inner();
+        {
+            Ok(resp) => resp.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                return Err(GatewayError::unsupported(anyhow!(
+                    "reverse proxy node does not support host-key trust; upgrade it"
+                )));
+            }
+            Err(status) => {
+                self.registry.unregister(&self.name).await;
+                return Err(GatewayError::transport(anyhow!(
+                    "trust_host_key RPC failed: {}",
+                    status
+                )));
+            }
+        };
         Ok(protocol::trust_outcome_from_rpc(response))
     }
 }

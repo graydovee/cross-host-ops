@@ -87,7 +87,7 @@ proptest! {
         input in arb_command(),
         shell in arb_shell(),
     ) {
-        let wrapped = wrap_in_shell(&input, shell);
+        let wrapped = wrap_in_shell(&input, shell, false);
         let recovered = simulate_shell_unwrap(&wrapped);
 
         prop_assert_eq!(

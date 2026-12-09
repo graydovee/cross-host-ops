@@ -8,7 +8,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -23,8 +22,10 @@ use crate::config::{
 };
 use crate::daemon::connection_manager::{ConnectionStatusSnapshot, ManagedPool, PoolLease};
 use crate::daemon::session::TargetSession;
-use crate::daemon::session::direct::{ClientHandler, DirectSshSession, connect_authenticated};
-use crate::daemon::shell::{build_final_command, resolve_shell};
+use crate::daemon::session::direct::{
+    ChannelExitMap, ClientHandler, DirectSshSession, connect_authenticated,
+};
+use crate::daemon::shell::{SessionExecSpec, build_final_command, resolve_shell};
 use crate::protocol::ServerListRow;
 use crate::types::ServerListSource;
 
@@ -49,7 +50,7 @@ struct ResolvedTarget {
 /// for each operation; the handshake is paid once and reused.
 pub(crate) struct PooledHandle {
     handle: Handle<ClientHandler>,
-    exit_code: Arc<AtomicU32>,
+    exit_codes: ChannelExitMap,
 }
 
 impl PooledHandle {
@@ -290,7 +291,7 @@ impl DirectGateway {
             let lease = tokio::time::timeout(
                 self.config.read().await.ssh.connect_timeout,
                 self.pool.checkout_or_create_with(key.clone(), || async {
-                    let (handle, exit_code) = connect_authenticated(
+                    let (handle, exit_codes) = connect_authenticated(
                         &resolved.host,
                         resolved.port,
                         &resolved.user,
@@ -313,7 +314,7 @@ impl DirectGateway {
                             ))
                         }
                     })?;
-                    Ok::<PooledHandle, GatewayError>(PooledHandle { handle, exit_code })
+                    Ok::<PooledHandle, GatewayError>(PooledHandle { handle, exit_codes })
                 }),
             )
             .await
@@ -366,7 +367,7 @@ impl DirectGateway {
                 )));
             }
         };
-        let exit_code = lease.resource().exit_code.clone();
+        let exit_codes = lease.resource().exit_codes.clone();
         let pool = self.pool.clone();
         let on_done = Box::new(move || {
             if lease.resource().is_alive() {
@@ -375,7 +376,7 @@ impl DirectGateway {
                 pool.discard(lease);
             }
         });
-        Ok(Box::new(DirectSshSession::new(channel, exit_code, on_done)) as Box<dyn TargetSession>)
+        Ok(Box::new(DirectSshSession::new(channel, exit_codes, on_done)) as Box<dyn TargetSession>)
     }
 }
 
@@ -403,12 +404,14 @@ impl Gateway for DirectGateway {
         argv: &[String],
         shell: &str,
         no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        shell_command: bool,
+        allocate_pty: bool,
+    ) -> Result<(Box<dyn TargetSession>, SessionExecSpec), GatewayError> {
         let resolved = self.resolve_target(target).await?;
         let eff_shell = Self::effective_shell(shell, no_shell, &resolved);
-        let command = build_final_command(argv, &eff_shell);
+        let command = build_final_command(argv, &eff_shell, shell_command, allocate_pty);
         let session = self.open_pooled_session(&resolved, target).await?;
-        Ok((session, command))
+        Ok((session, SessionExecSpec::Command(command)))
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {

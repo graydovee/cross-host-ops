@@ -54,7 +54,7 @@ proptest! {
         // Confirm input actually contains a single quote
         prop_assume!(input.contains('\''));
 
-        let wrapped = wrap_in_shell(&input, shell);
+        let wrapped = wrap_in_shell(&input, shell, false);
 
         // The wrapped format is: <shell> <flags> '<payload>'
         // Find the first opening quote after the flags
@@ -102,7 +102,7 @@ proptest! {
     ) {
         prop_assume!(input.contains('\''));
 
-        let wrapped = wrap_in_shell(&input, shell);
+        let wrapped = wrap_in_shell(&input, shell, false);
 
         // Extract payload between outer quotes
         let prefix_end = wrapped.find(" '").expect("wrapped should contain \" '\"");

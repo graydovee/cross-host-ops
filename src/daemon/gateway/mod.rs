@@ -34,6 +34,7 @@ use tokio::sync::RwLock;
 use crate::config::GatewayConfig;
 use crate::daemon::connection_manager::ConnectionStatusSnapshot;
 use crate::daemon::session::TargetSession;
+use crate::daemon::shell::SessionExecSpec;
 use crate::protocol::ServerListRow;
 
 use self::auth::AuthPrompter;
@@ -83,13 +84,16 @@ pub trait Gateway: Send + Sync {
     /// this is distinct from [`Gateway::open_session`].
     ///
     /// Requires [`Capabilities::EXEC`].
+    #[allow(clippy::too_many_arguments)]
     async fn open_exec_session(
         &self,
         target: &str,
         argv: &[String],
         shell: &str,
         no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError>;
+        shell_command: bool,
+        allocate_pty: bool,
+    ) -> Result<(Box<dyn TargetSession>, SessionExecSpec), GatewayError>;
 
     /// Open a bare [`TargetSession`] to `target`. Used by the transparent proxy,
     /// the multi-hop tunnel, and `xho cp` (which then drives the sftp subsystem).
@@ -114,10 +118,10 @@ pub trait Gateway: Send + Sync {
                 let sess = self.open_session(target).await?;
                 let sftp = crate::daemon::session::sftp_copy::open_sftp(sess)
                     .await
-                    .map_err(|e| GatewayError::execution(anyhow!("{}", e)))?;
+                    .map_err(classify_sftp_error)?;
                 crate::daemon::session::sftp_copy::run(&sftp, &mut spec)
                     .await
-                    .map_err(|e| GatewayError::execution(anyhow!("{}", e)))
+                    .map_err(classify_sftp_error)
             }
             .await;
             match result {
@@ -176,6 +180,20 @@ pub trait Gateway: Send + Sync {
         _options: ListServersOptions,
     ) -> Result<Vec<ServerListRow>, GatewayError> {
         self.list_servers().await
+    }
+
+    /// Return `(trust_target, hint_target)` pairs to check under `[ssh] host_key_policy = "ask"`.
+    /// Default: `[(end_target, input_target)]`.
+    fn host_key_trust_targets(
+        &self,
+        end_target: &str,
+        input_target: &str,
+    ) -> Vec<(String, String)> {
+        if end_target == "_self" {
+            Vec::new()
+        } else {
+            vec![(end_target.to_string(), input_target.to_string())]
+        }
     }
 
     /// Inspect or record the host key for `target`, resolved exactly like an
@@ -351,6 +369,15 @@ impl GatewayError {
         } else {
             message
         }
+    }
+}
+
+/// Classify an SFTP error as transport vs execution so download retries trigger on transport failures.
+fn classify_sftp_error(error: anyhow::Error) -> GatewayError {
+    if is_transport_error(&error) {
+        GatewayError::transport(error)
+    } else {
+        GatewayError::execution(error)
     }
 }
 

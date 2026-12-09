@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use crate::config::DirectAuth;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::local::LocalSession;
-use crate::daemon::shell::{build_final_command, resolve_shell};
+use crate::daemon::shell::{
+    SessionExecSpec, build_interactive_shell_command, build_remote_command, resolve_shell,
+    shell_flags,
+};
 use crate::protocol::ServerListRow;
 use crate::types::ServerListSource;
 
@@ -121,16 +124,52 @@ impl Gateway for LocalhostGateway {
         argv: &[String],
         shell: &str,
         no_shell: bool,
-    ) -> Result<(Box<dyn TargetSession>, String), GatewayError> {
+        shell_command: bool,
+        allocate_pty: bool,
+    ) -> Result<(Box<dyn TargetSession>, SessionExecSpec), GatewayError> {
         let cli_shell = (!shell.is_empty()).then_some(shell);
         let eff_shell =
             resolve_shell(cli_shell, no_shell, Some(self.shell.as_str()), "").unwrap_or_default();
-        let command = build_final_command(argv, &eff_shell);
-        Ok((self.new_session(), command))
+        let spec = if shell_command && argv.len() == 1 {
+            let run_shell = if eff_shell.is_empty() {
+                self.shell.clone()
+            } else {
+                eff_shell
+            };
+            let flag = shell_flags(&run_shell, allocate_pty).to_string();
+            SessionExecSpec::ShellArgv {
+                shell: run_shell,
+                flag,
+                command: argv[0].clone(),
+            }
+        } else if eff_shell.is_empty() {
+            SessionExecSpec::DirectArgv(argv.to_vec())
+        } else {
+            let inner = if allocate_pty {
+                build_interactive_shell_command(argv)
+            } else {
+                build_remote_command(argv)
+            };
+            let flag = shell_flags(&eff_shell, allocate_pty).to_string();
+            SessionExecSpec::ShellArgv {
+                shell: eff_shell,
+                flag,
+                command: inner,
+            }
+        };
+        Ok((self.new_session(), spec))
     }
 
     async fn open_session(&self, _target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
         Ok(self.new_session())
+    }
+
+    fn host_key_trust_targets(
+        &self,
+        _end_target: &str,
+        _input_target: &str,
+    ) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     async fn list_servers(&self) -> Result<Vec<ServerListRow>, GatewayError> {

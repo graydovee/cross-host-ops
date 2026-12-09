@@ -46,7 +46,6 @@ pub(crate) struct ManagedSingleton<T> {
 struct SingletonEntry<T> {
     resource: Arc<T>,
     generation: u64,
-    created_at: Instant,
     last_used: Instant,
 }
 
@@ -113,7 +112,6 @@ impl<T> ManagedSingleton<T> {
         self.inner.lock().await.replace(SingletonEntry {
             resource: resource.clone(),
             generation,
-            created_at: now,
             last_used: now,
         });
         Ok(SingletonLease {
@@ -169,11 +167,12 @@ impl<T> ManagedSingleton<T> {
     pub(crate) async fn status_snapshot(&self, key: impl Into<String>) -> ConnectionStatusSnapshot {
         let guard = self.inner.lock().await;
         if let Some(entry) = guard.as_ref() {
+            let active = Arc::strong_count(&entry.resource).saturating_sub(1);
             ConnectionStatusSnapshot {
                 key: key.into(),
                 generation: entry.generation,
-                active: Arc::strong_count(&entry.resource).saturating_sub(1),
-                idle: 1,
+                active,
+                idle: if active == 0 { 1 } else { 0 },
                 capacity: 1,
             }
         } else {
@@ -217,15 +216,69 @@ struct PoolState<T> {
     notify: Arc<Notify>,
     idle: Vec<PoolEntry<T>>,
     active: usize,
+    waiters: usize,
     latest_generation: u64,
 }
 
 struct PoolEntry<T> {
     resource: T,
     generation: u64,
-    created_at: Instant,
     last_used: Instant,
     permit: OwnedSemaphorePermit,
+}
+
+enum CheckoutAttempt<K: Eq + Hash, T> {
+    Idle(PoolLease<K, T>),
+    Acquired(OwnedSemaphorePermit),
+    Wait(Arc<Notify>),
+}
+
+struct WaiterGuard<K: Eq + Hash, T> {
+    key: K,
+    inner: Arc<Mutex<HashMap<K, PoolState<T>>>>,
+}
+
+impl<K: Eq + Hash, T> Drop for WaiterGuard<K, T> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        let remove_key = if let Some(state) = inner.get_mut(&self.key) {
+            state.waiters = state.waiters.saturating_sub(1);
+            state.active == 0 && state.idle.is_empty() && state.waiters == 0
+        } else {
+            false
+        };
+        if remove_key {
+            inner.remove(&self.key);
+        }
+    }
+}
+
+struct ActiveCreateGuard<K: Eq + Hash, T> {
+    key: K,
+    permit: Option<OwnedSemaphorePermit>,
+    inner: Arc<Mutex<HashMap<K, PoolState<T>>>>,
+    committed: bool,
+}
+
+impl<K: Eq + Hash, T> Drop for ActiveCreateGuard<K, T> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Release permit before notifying so a woken waiter can acquire immediately.
+        self.permit.take();
+        let mut inner = self.inner.lock();
+        let remove_key = if let Some(state) = inner.get_mut(&self.key) {
+            state.active = state.active.saturating_sub(1);
+            state.notify.notify_one();
+            state.active == 0 && state.idle.is_empty() && state.waiters == 0
+        } else {
+            false
+        };
+        if remove_key {
+            inner.remove(&self.key);
+        }
+    }
 }
 
 pub(crate) struct PoolLease<K: Eq + Hash, T> {
@@ -260,48 +313,44 @@ where
     {
         let mut create = Some(create);
         loop {
-            if let Some(lease) = self.checkout_idle(&key) {
-                return Ok(lease);
-            }
-
-            let (semaphore, notify) = self.pool_handles(&key);
-            match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    self.mark_active(&key);
-                    let create = create
+            match self.try_checkout_or_acquire(&key) {
+                CheckoutAttempt::Idle(lease) => return Ok(lease),
+                CheckoutAttempt::Acquired(permit) => {
+                    let mut guard = ActiveCreateGuard {
+                        key: key.clone(),
+                        permit: Some(permit),
+                        inner: self.inner.clone(),
+                        committed: false,
+                    };
+                    let create_fn = create
                         .take()
                         .expect("managed pool create callback consumed before use");
-                    match create().await {
-                        Ok(resource) => {
-                            let generation = self.allocate_generation();
-                            self.record_generation(&key, generation);
-                            return Ok(PoolLease {
-                                key,
-                                resource: Some(resource),
-                                generation,
-                                permit: Some(permit),
-                                inner: self.inner.clone(),
-                            });
-                        }
-                        Err(error) => {
-                            self.unmark_active_and_notify(&key);
-                            drop(permit);
-                            return Err(error);
-                        }
-                    }
+                    let resource = create_fn().await?;
+                    guard.committed = true;
+                    let permit = guard
+                        .permit
+                        .take()
+                        .expect("active create guard missing permit");
+                    let generation = self.allocate_generation();
+                    self.record_generation(&key, generation);
+                    return Ok(PoolLease {
+                        key,
+                        resource: Some(resource),
+                        generation,
+                        permit: Some(permit),
+                        inner: self.inner.clone(),
+                    });
                 }
-                Err(TryAcquireError::NoPermits) => {
+                CheckoutAttempt::Wait(notify) => {
+                    let _waiter_guard = WaiterGuard {
+                        key: key.clone(),
+                        inner: self.inner.clone(),
+                    };
                     let notified = notify.notified();
-                    if let Some(lease) = self.checkout_idle(&key) {
-                        return Ok(lease);
-                    }
-                    if semaphore.available_permits() > 0 {
+                    if self.has_idle_or_permit(&key) {
                         continue;
                     }
                     notified.await;
-                }
-                Err(TryAcquireError::Closed) => {
-                    unreachable!("managed pool semaphore is never closed");
                 }
             }
         }
@@ -325,7 +374,6 @@ where
         state.idle.push(PoolEntry {
             resource,
             generation: lease.generation,
-            created_at: now,
             last_used: now,
             permit,
         });
@@ -361,7 +409,7 @@ where
                 state.notify.notify_waiters();
             }
         }
-        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty());
+        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty() || state.waiters > 0);
         discarded
     }
 
@@ -372,7 +420,7 @@ where
         let remove_key = if let Some(state) = inner.get_mut(&lease.key) {
             state.active = state.active.saturating_sub(1);
             state.notify.notify_one();
-            state.active == 0 && state.idle.is_empty()
+            state.active == 0 && state.idle.is_empty() && state.waiters == 0
         } else {
             false
         };
@@ -395,7 +443,7 @@ where
                 state.notify.notify_waiters();
             }
         }
-        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty());
+        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty() || state.waiters > 0);
     }
 
     pub(crate) fn total_entries(&self) -> usize {
@@ -423,43 +471,43 @@ where
             .collect()
     }
 
-    fn checkout_idle(&self, key: &K) -> Option<PoolLease<K, T>> {
-        let mut inner = self.inner.lock();
-        let state = inner.get_mut(key)?;
-        let entry = state.idle.pop()?;
-        state.active += 1;
-        state.latest_generation = state.latest_generation.max(entry.generation);
-        Some(PoolLease {
-            key: key.clone(),
-            resource: Some(entry.resource),
-            generation: entry.generation,
-            permit: Some(entry.permit),
-            inner: self.inner.clone(),
-        })
-    }
-
-    fn pool_handles(&self, key: &K) -> (Arc<Semaphore>, Arc<Notify>) {
+    fn try_checkout_or_acquire(&self, key: &K) -> CheckoutAttempt<K, T> {
         let mut inner = self.inner.lock();
         let state = inner
             .entry(key.clone())
             .or_insert_with(|| PoolState::new(self.capacity));
-        (state.semaphore.clone(), state.notify.clone())
-    }
-
-    fn mark_active(&self, key: &K) {
-        let mut inner = self.inner.lock();
-        let state = inner
-            .entry(key.clone())
-            .or_insert_with(|| PoolState::new(self.capacity));
-        state.active += 1;
-    }
-
-    fn unmark_active_and_notify(&self, key: &K) {
-        let mut inner = self.inner.lock();
-        if let Some(state) = inner.get_mut(key) {
-            state.active = state.active.saturating_sub(1);
-            state.notify.notify_one();
+        if let Some(entry) = state.idle.pop() {
+            state.active += 1;
+            state.latest_generation = state.latest_generation.max(entry.generation);
+            return CheckoutAttempt::Idle(PoolLease {
+                key: key.clone(),
+                resource: Some(entry.resource),
+                generation: entry.generation,
+                permit: Some(entry.permit),
+                inner: self.inner.clone(),
+            });
         }
+        match state.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => {
+                state.active += 1;
+                CheckoutAttempt::Acquired(permit)
+            }
+            Err(TryAcquireError::NoPermits) => {
+                state.waiters += 1;
+                CheckoutAttempt::Wait(state.notify.clone())
+            }
+            Err(TryAcquireError::Closed) => {
+                unreachable!("managed pool semaphore is never closed");
+            }
+        }
+    }
+
+    fn has_idle_or_permit(&self, key: &K) -> bool {
+        let inner = self.inner.lock();
+        let Some(state) = inner.get(key) else {
+            return true;
+        };
+        !state.idle.is_empty() || state.semaphore.available_permits() > 0
     }
 
     fn record_generation(&self, key: &K, generation: u64) {
@@ -485,6 +533,7 @@ impl<T> PoolState<T> {
             notify: Arc::new(Notify::new()),
             idle: Vec::new(),
             active: 0,
+            waiters: 0,
             latest_generation: 0,
         }
     }
@@ -526,7 +575,7 @@ where
         let remove_key = if let Some(state) = inner.get_mut(&self.key) {
             state.active = state.active.saturating_sub(1);
             state.notify.notify_one();
-            state.active == 0 && state.idle.is_empty()
+            state.active == 0 && state.idle.is_empty() && state.waiters == 0
         } else {
             false
         };

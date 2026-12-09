@@ -14,7 +14,7 @@ use tonic::Streaming;
 use uuid::Uuid;
 
 use super::DaemonState;
-use super::gateway::{Gateway, GatewayKind, Route};
+use super::gateway::{Gateway, Route};
 use crate::config::HostKeyPolicy;
 use crate::protocol::rpc as proto_rpc;
 use crate::protocol::{self, AuthPromptMessage, TrustHostKeyParams, TrustState};
@@ -92,7 +92,10 @@ impl TrustPrompt<'_> {
                         }
                         Some(proto_rpc::execute_request::Request::StdinData(data)) => {
                             if let Some(stdin) = prompt.stdin {
-                                let _ = stdin.send(data.data).await;
+                                if !data.data.is_empty() {
+                                    // Never block the prompt loop on a bounded channel.
+                                    let _ = stdin.try_send(data.data);
+                                }
                             }
                         }
                         Some(_) => {}
@@ -157,15 +160,10 @@ pub(crate) async fn ensure_route_trusted(
         None => return Ok(()),
     };
 
-    // The remote daemon's own endpoint (xhod gateways dial out to it).
-    if gateway.kind() == GatewayKind::Xhod {
-        ensure_endpoint_trusted(&gateway, "_self", &route.gateway_name, &mut prompt).await?;
-    }
-    // The end target: direct hosts, assets behind a bastion, targets behind a
-    // reverse proxy node. The jumpserver gateway maps any target onto its
-    // bastion endpoint, so this covers both.
-    if gateway.kind() != GatewayKind::Localhost && route.end_target != "_self" {
-        ensure_endpoint_trusted(&gateway, &route.end_target, input_target, &mut prompt).await?;
+    for (trust_target, hint_target) in
+        gateway.host_key_trust_targets(&route.end_target, input_target)
+    {
+        ensure_endpoint_trusted(&gateway, &trust_target, &hint_target, &mut prompt).await?;
     }
     Ok(())
 }
@@ -185,7 +183,8 @@ async fn ensure_endpoint_trusted(
         .await
     {
         Ok(outcome) => outcome,
-        Err(_) => return Ok(()),
+        Err(e) if e.kind == super::gateway::ErrorKind::Unsupported => return Ok(()),
+        Err(e) => return Err(anyhow!("{}", e.user_message())),
     };
     match outcome.state {
         TrustState::Known | TrustState::Added | TrustState::Replaced => Ok(()),
@@ -252,7 +251,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::gateway::{Capabilities, GatewayError};
+    use super::super::gateway::{Capabilities, GatewayError, GatewayKind};
     use crate::config::AppConfig;
 
     /// A gateway whose trust answers are scripted; records call count and the
@@ -299,13 +298,45 @@ mod tests {
             Capabilities::EXEC
         }
 
+        fn host_key_trust_targets(
+            &self,
+            end_target: &str,
+            input_target: &str,
+        ) -> Vec<(String, String)> {
+            match self.kind {
+                GatewayKind::Localhost => Vec::new(),
+                GatewayKind::Xhod => {
+                    let mut out = vec![("_self".to_string(), self.gateway_name.clone())];
+                    if end_target != "_self" {
+                        out.push((end_target.to_string(), input_target.to_string()));
+                    }
+                    out
+                }
+                _ => {
+                    if end_target == "_self" {
+                        Vec::new()
+                    } else {
+                        vec![(end_target.to_string(), input_target.to_string())]
+                    }
+                }
+            }
+        }
+
         async fn open_exec_session(
             &self,
             _target: &str,
             _argv: &[String],
             _shell: &str,
             _no_shell: bool,
-        ) -> Result<(Box<dyn super::super::session::TargetSession>, String), GatewayError> {
+            _shell_command: bool,
+            _allocate_pty: bool,
+        ) -> Result<
+            (
+                Box<dyn super::super::session::TargetSession>,
+                crate::daemon::shell::SessionExecSpec,
+            ),
+            GatewayError,
+        > {
             unimplemented!("not needed for trust tests")
         }
 
@@ -346,7 +377,7 @@ mod tests {
         DaemonState {
             config_path: PathBuf::from("/tmp/xho-host-key-test/config.toml"),
             config: Arc::new(tokio::sync::RwLock::new(config)),
-            gateways,
+            gateways: std::sync::Arc::new(tokio::sync::RwLock::new(gateways)),
             oversight: super::super::Oversight::disabled(),
             shutdown_tx: mpsc::channel(1).0,
             origin: super::super::DaemonOrigin::External,

@@ -21,6 +21,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, known_hosts, load_secret_key, 
 use sha1::Sha1;
 use tokio::time::timeout;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::config::{AppConfig, HostKeyPolicy, MfaConfig, default_known_hosts_path, expand_tilde};
 
@@ -47,26 +48,55 @@ impl RemoteTarget {
     }
 }
 
-/// Parse a remote target string of the form `[user@]host[:port]`.
+/// Parse a remote target string of the form `[user@]host[:port]` (supports IPv6 `[::1]:12222` or bare `2001:db8::1`).
 /// Defaults to user "xho" and port 12222 when not specified.
 pub fn parse_remote_target(input: &str) -> Result<RemoteTarget> {
-    if input.trim().is_empty() {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         bail!("remote target must not be empty");
     }
 
-    let (user, host_port) = match input.rsplit_once('@') {
+    let (user, host_port) = match trimmed.rsplit_once('@') {
         Some((user, host_port)) if !user.is_empty() => (user.to_string(), host_port),
-        _ => (DEFAULT_REMOTE_USER.to_string(), input),
+        Some((_, _)) => bail!(
+            "remote user before '@' must not be empty in target {}",
+            input
+        ),
+        None => (DEFAULT_REMOTE_USER.to_string(), trimmed),
     };
 
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !port.is_empty() => {
-            let port = port
+    let (host, port) = if host_port.starts_with('[') {
+        let close_idx = host_port
+            .find(']')
+            .ok_or_else(|| anyhow!("unclosed '[' in remote target {}", input))?;
+        let inner_host = &host_port[1..close_idx];
+        let rest = &host_port[close_idx + 1..];
+        let port = if rest.is_empty() {
+            DEFAULT_REMOTE_PORT
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            if port_str.is_empty() {
+                bail!("empty port after ':' in target {}", input);
+            }
+            port_str
                 .parse::<u16>()
-                .with_context(|| format!("invalid remote port in target {}", input))?;
-            (host.to_string(), port)
+                .with_context(|| format!("invalid remote port in target {}", input))?
+        } else {
+            bail!("unexpected suffix after ']' in target {}", input);
+        };
+        (inner_host.to_string(), port)
+    } else if host_port.matches(':').count() > 1 {
+        // Unbracketed IPv6 literal (e.g. `2001:db8::1`), no port.
+        (host_port.to_string(), DEFAULT_REMOTE_PORT)
+    } else if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if port_str.is_empty() {
+            bail!("empty port after ':' in target {}", input);
         }
-        _ => (host_port.to_string(), DEFAULT_REMOTE_PORT),
+        let port = port_str
+            .parse::<u16>()
+            .with_context(|| format!("invalid remote port in target {}", input))?;
+        (host.to_string(), port)
+    } else {
+        (host_port.to_string(), DEFAULT_REMOTE_PORT)
     };
 
     if host.trim().is_empty() {
@@ -104,9 +134,13 @@ pub async fn fetch_host_key(host: &str, port: u16) -> Result<ssh_key::PublicKey>
     let handler = CaptureHandler {
         capture: capture.clone(),
     };
-    let handle = client::connect(Arc::new(client::Config::default()), (host, port), handler)
-        .await
-        .with_context(|| format!("failed to connect to {host}:{port}"))?;
+    let handle = timeout(
+        Duration::from_secs(10),
+        client::connect(Arc::new(client::Config::default()), (host, port), handler),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to {host}:{port}"))?
+    .with_context(|| format!("failed to connect to {host}:{port}"))?;
 
     let host_key = capture
         .lock()
@@ -202,6 +236,8 @@ pub fn inspect_known_host(
     }
 }
 
+static KNOWN_HOSTS_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Record a host key in the known_hosts file so future connections are trusted.
 pub fn trust_known_host(
     host: &str,
@@ -209,21 +245,30 @@ pub fn trust_known_host(
     public_key: &ssh_key::PublicKey,
     path: &Path,
 ) -> Result<()> {
+    let _guard = KNOWN_HOSTS_LOCK.lock();
     known_hosts::learn_known_hosts_path(host, port, public_key, path)
         .map_err(|error| anyhow!("failed to write known_hosts: {}", error))
 }
 
+fn known_host_matches_token(token: &str, host: &str, port: u16) -> bool {
+    if port == 22 {
+        token == host
+    } else {
+        token == format!("[{host}]:{port}")
+    }
+}
+
 /// Replace every recorded key for `host:port` with `public_key`.
 ///
-/// The recorded entries are located via `known_host_keys_path` (line numbers)
-/// and removed by rewriting the file; the new entry is appended, mirroring
-/// `learn_known_hosts_path`'s line format.
+/// Serialized with `KNOWN_HOSTS_LOCK` and written atomically via temp file +
+/// rename. Multi-host comma-separated lines only strip the matching host token.
 pub fn replace_known_host(
     host: &str,
     port: u16,
     public_key: &ssh_key::PublicKey,
     path: &Path,
 ) -> Result<()> {
+    let _guard = KNOWN_HOSTS_LOCK.lock();
     let recorded = known_hosts::known_host_keys_path(host, port, path)?;
     let key_line = public_key
         .to_openssh()
@@ -235,13 +280,34 @@ pub fn replace_known_host(
     };
     let entry = format!("{host_field} {key_line}");
 
-    let mut lines: Vec<String> = match std::fs::read_to_string(path) {
-        Ok(content) => content.lines().map(str::to_string).collect(),
-        Err(_) => Vec::new(),
+    let mut lines: Vec<String> = if path.exists() {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?
+            .lines()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
     };
     for (line_no, _) in recorded.iter().rev() {
         if *line_no >= 1 && *line_no <= lines.len() {
-            lines.remove(line_no - 1);
+            let idx = line_no - 1;
+            let line = &lines[idx];
+            if let Some((hosts_col, rest)) = line.split_once(char::is_whitespace) {
+                let remaining: Vec<&str> = hosts_col
+                    .split(',')
+                    .filter(|tok| !known_host_matches_token(tok.trim(), host, port))
+                    .collect();
+                if remaining.is_empty() {
+                    lines.remove(idx);
+                } else if remaining.len() != hosts_col.split(',').count() {
+                    lines[idx] = format!("{} {}", remaining.join(","), rest);
+                } else {
+                    lines.remove(idx);
+                }
+            } else {
+                lines.remove(idx);
+            }
         }
     }
     lines.push(entry);
@@ -249,8 +315,24 @@ pub fn replace_known_host(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, lines.join("\n") + "\n")
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("known_hosts"),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut payload = lines.join("\n");
+    if !payload.is_empty() {
+        payload.push('\n');
+    }
+    std::fs::write(&tmp_path, payload)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
@@ -382,6 +464,11 @@ pub fn verify_host_key(
                     Err(error) => {
                         warn!(host, port, error = %format!("{error:#}"),
                             "failed to record host key for accept-new policy");
+                        return Err(HostKeyRejection::Unverifiable {
+                            host: host.to_string(),
+                            port,
+                            reason: format!("failed to record host key: {error}"),
+                        });
                     }
                 }
             }
@@ -777,9 +864,17 @@ pub fn generate_totp(config: &MfaConfig) -> Result<String> {
     if config.digest.to_ascii_lowercase() != "sha1" {
         bail!("only sha1 TOTP is supported");
     }
-    let secret = BASE32_NOPAD
-        .decode(config.totp_secret_base32.as_bytes())
-        .context("invalid base32 TOTP secret")?;
+    if config.period == 0 {
+        bail!("TOTP period must be greater than 0");
+    }
+    if config.digits == 0 || config.digits > 9 {
+        bail!("TOTP digits must be between 1 and 9");
+    }
+    let secret = Zeroizing::new(
+        BASE32_NOPAD
+            .decode(config.totp_secret_base32.as_bytes())
+            .context("invalid base32 TOTP secret")?,
+    );
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before unix epoch")?;

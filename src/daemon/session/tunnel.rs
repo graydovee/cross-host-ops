@@ -32,7 +32,15 @@ pub(crate) struct TunneledSession {
 
 impl TunneledSession {
     pub(crate) fn new(client: RpcClient, target: String) -> Self {
-        Self::new_with_exec(client, target, Vec::new(), String::new(), false)
+        Self::new_with_exec(
+            client,
+            target,
+            Vec::new(),
+            String::new(),
+            false,
+            false,
+            false,
+        )
     }
 
     pub(crate) fn new_with_exec(
@@ -41,11 +49,21 @@ impl TunneledSession {
         argv: Vec<String>,
         shell: String,
         no_shell: bool,
+        shell_command: bool,
+        allocate_pty: bool,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
         let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
         tokio::spawn(driver(
-            client, target, argv, shell, no_shell, cmd_rx, events_tx,
+            client,
+            target,
+            argv,
+            shell,
+            no_shell,
+            shell_command,
+            allocate_pty,
+            cmd_rx,
+            events_tx,
         ));
         Self {
             writer: Some(SessionWriter { tx: cmd_tx }),
@@ -63,12 +81,15 @@ impl TargetSession for TunneledSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn driver(
     mut client: RpcClient,
     target: String,
     argv: Vec<String>,
     shell: String,
     no_shell: bool,
+    shell_command: bool,
+    allocate_pty: bool,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
 ) {
@@ -96,6 +117,8 @@ async fn driver(
                 argv,
                 shell,
                 no_shell,
+                shell_command,
+                allocate_pty,
             })),
         })
         .await
@@ -134,6 +157,11 @@ async fn driver(
                     Some(reply),
                     r::session_request::Msg::Exec(r::SessionExec { command }),
                 ),
+                SessionCommand::ExecDirect { reply, .. }
+                | SessionCommand::ExecShell { reply, .. } => {
+                    let _ = reply.send(Err(super::unsupported("direct/shell argv exec")));
+                    continue;
+                }
                 SessionCommand::Shell { reply } => (
                     Some(reply),
                     r::session_request::Msg::Shell(r::SessionShell {}),
@@ -188,7 +216,6 @@ async fn driver(
                     }
                     Some(r::session_response::Msg::ExitSignal(s)) => {
                         let _ = events_tx.send(SessionEvent::ExitSignal(s.signal));
-                        let _ = events_tx.send(SessionEvent::ExitStatus(255));
                     }
                     Some(r::session_response::Msg::Eof(_)) => {
                         let _ = events_tx.send(SessionEvent::Eof);
@@ -226,19 +253,4 @@ async fn driver(
         }
     }
     uplink.abort();
-}
-
-fn forward_trailing(resp: r::SessionResponse, events_tx: &mpsc::UnboundedSender<SessionEvent>) {
-    match resp.msg {
-        Some(r::session_response::Msg::Data(d)) => {
-            let _ = events_tx.send(SessionEvent::Stdout(d.data));
-        }
-        Some(r::session_response::Msg::Stderr(d)) => {
-            let _ = events_tx.send(SessionEvent::Stderr(d.data));
-        }
-        Some(r::session_response::Msg::ExitStatus(s)) => {
-            let _ = events_tx.send(SessionEvent::ExitStatus(s.code));
-        }
-        _ => {}
-    }
 }

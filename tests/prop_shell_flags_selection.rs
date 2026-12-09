@@ -30,18 +30,18 @@ proptest! {
     /// For any shell name string, `wrap_in_shell` uses `-ic` only for "bash"
     /// and "zsh", and `-c` for all other shell names.
     #[test]
-    fn prop_shell_flag_selection(shell_name in arb_shell_name()) {
-        let output = wrap_in_shell("test", &shell_name);
+    fn prop_shell_flag_selection(shell_name in arb_shell_name(), interactive in proptest::bool::ANY) {
+        let output = wrap_in_shell("test", &shell_name, interactive);
 
-        if shell_name == "bash" || shell_name == "zsh" {
-            // bash and zsh must use -ic flag
+        if interactive && (shell_name == "bash" || shell_name == "zsh") {
+            // bash and zsh use -ic only when interactive (PTY allocated)
             prop_assert!(
                 output.contains(&format!("{} -ic '", shell_name)),
                 "Expected '{} -ic ' in output for shell={:?}, got: {:?}",
                 shell_name, shell_name, output
             );
         } else {
-            // All other shells must use -c flag (not -ic)
+            // Non-interactive or other shells must use -c flag (never -ic)
             prop_assert!(
                 output.contains(&format!("{} -c '", shell_name)),
                 "Expected '{} -c ' in output for shell={:?}, got: {:?}",
@@ -49,8 +49,8 @@ proptest! {
             );
             prop_assert!(
                 !output.contains(&format!("{} -ic '", shell_name)),
-                "Shell {:?} must NOT use -ic flag, got: {:?}",
-                shell_name, output
+                "Shell {:?} (interactive={}) must NOT use -ic flag, got: {:?}",
+                shell_name, interactive, output
             );
         }
     }
