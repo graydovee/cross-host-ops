@@ -245,6 +245,7 @@ fn reconcile_daemon_gateways(
 
 /// Compare two [`ReverseProxyClientConfig`] values field-by-field to detect
 /// whether SIGHUP needs to start, stop, or restart the reverse-proxy client.
+#[cfg(any(unix, test))]
 pub(crate) fn reverse_proxy_config_changed(
     old: &ReverseProxyClientConfig,
     new: &ReverseProxyClientConfig,

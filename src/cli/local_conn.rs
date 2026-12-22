@@ -40,6 +40,7 @@ pub(crate) struct LocalAuthInterceptor {
 }
 
 impl LocalAuthInterceptor {
+    #[cfg(unix)]
     pub(crate) fn none() -> Self {
         Self { token: None }
     }
@@ -164,6 +165,8 @@ impl LocalEndpoint {
         socket_path: &str,
         tcp_lock_file: &str,
     ) -> Result<Self> {
+        #[cfg(not(unix))]
+        let _ = socket_path;
         match transport {
             #[cfg(unix)]
             LocalTransport::Unix => Ok(Self::Unix(PathBuf::from(socket_path))),

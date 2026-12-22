@@ -36,9 +36,19 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --target ${{ matrix.target }} --locked
 
-      - name: cargo build binaries (windows)
+      - name: cargo build release binaries (windows)
         if: runner.os == 'Windows'
-        run: cargo build --target ${{ matrix.target }} --bin xho --bin xhod --locked
+        run: cargo build --release --target ${{ matrix.target }} --bin xho --bin xhod --locked
+
+      - name: Upload Windows release binaries
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v5
+        with:
+          name: xho-windows-${{ github.sha }}
+          path: |
+            target/${{ matrix.target }}/release/xho.exe
+            target/${{ matrix.target }}/release/xhod.exe
+          retention-days: 7
 
       - name: cargo build release binaries (linux)
         if: runner.os == 'Linux'

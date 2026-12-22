@@ -43,9 +43,9 @@ use super::rpc_service::XhoRpcService;
 use super::ssh_server::{
     IncomingConn, LocalConn, RemoteSshServer, ReverseProxyHandshake, load_host_keys,
 };
-use super::state::{
-    CliStartOptions, DaemonOrigin, DaemonState, build_daemon_gateways, reverse_proxy_config_changed,
-};
+#[cfg(unix)]
+use super::state::reverse_proxy_config_changed;
+use super::state::{CliStartOptions, DaemonOrigin, DaemonState, build_daemon_gateways};
 use super::supervisor::{self, DaemonSupervisor, ReverseClientState, RuntimeStatus};
 use super::token_store;
 
@@ -107,6 +107,7 @@ impl ReadinessNotifier {
 
 /// Active reverse-proxy client supervisor handle enabling dynamic start, stop,
 /// and restart on SIGHUP whenever `[reverse_proxy]` changes.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct ReverseClientHandle {
     config: ReverseProxyClientConfig,
     cancel: CancellationToken,

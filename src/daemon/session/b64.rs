@@ -212,7 +212,7 @@ impl B64Encoder {
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.pending.is_empty() {
-            let group: Vec<u8> = self.pending.drain(..).collect();
+            let group = std::mem::take(&mut self.pending);
             out.extend_from_slice(&encode_group(&group));
             out.push(b'\n');
             self.encoded_total += out.len() as u64;

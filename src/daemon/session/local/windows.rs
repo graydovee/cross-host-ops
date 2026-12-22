@@ -159,12 +159,10 @@ impl ProcessControl {
         }
     }
 
-    pub(super) fn signal(&self, name: &str) {
-        match name.to_ascii_uppercase().as_str() {
-            // INT on ConPTY is routed in-band as 0x03 in `local/mod.rs`.
-            // All other signals terminate the child process tree cleanly.
-            _ => self.terminate_tree(),
-        }
+    pub(super) fn signal(&self, _name: &str) {
+        // INT on ConPTY is routed in-band as 0x03 in `local/mod.rs`.
+        // All other signals terminate the child process tree cleanly.
+        self.terminate_tree();
     }
 
     fn terminate_tree(&self) {
@@ -430,7 +428,7 @@ async fn spawn_pty(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            creation_flags as u32,
+            creation_flags,
             envblock.as_mut_ptr() as *const std::ffi::c_void,
             cwd_w
                 .as_ref()
@@ -640,7 +638,6 @@ pub(super) async fn run_stdin_writer(
                         res = stdin.write_all(&bytes) => res.is_ok(),
                     };
                     if !ok {
-                        handle = WriteHandle::Pipe(None);
                         break;
                     }
                 }
