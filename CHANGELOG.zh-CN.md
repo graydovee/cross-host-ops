@@ -9,6 +9,10 @@
 
 ## latest
 
+- 2026-12-22 [bug] 修复 `russh` 100% CPU 忙转、重复拉起多个 `cli_spawned` 守护进程、reverse proxy 每 10 秒重连风暴及 `/dev/ptmx` 句柄泄漏问题：升级 `russh 0.66` 并引入可取消握手、互斥实例/启动锁、结构化信号关闭与单 FD 本地 PTY 回收。
+- 2026-12-22 [feat] 补齐 Windows OpenSSH 目标与原生 Windows 宿主支持：支持 PowerShell/cmd 方言与自动识别、`user@host:C:\...` 及相对路径复制、ConPTY Job Object 进程树回收、Windows 无回显/VT 终端、带令牌鉴权的本地 TCP IPC 以及所有者 SDDL 权限保护。
+- 2026-12-22 [bug] 加固 CLI、配置与安全路径：`xho host add/remove` 改用 `toml_edit` 且不再泄露 `OPENAI_API_KEY`，修复 `xho cp` 在 macOS `/tmp` 下失败与上传确认死锁，全子命令支持 `--output=json` NDJSON 输出，并校验零时长与未知配置项。
+- 2026-12-22 [refactor] 模块化重构守护进程、本地会话与 jumpserver 引擎，CI 跨平台启用完整测试与 `-D warnings`，并移除全局 clippy 抑制项。
 - 2026-12-08 [bug] 修复 `xho exec` 输出非预期 `bash: cannot set terminal process group` 警告与多层 shell 包装（默认 `ssh.tty` 改为 `false`），并将代理审查提前至远端执行前，同步修复会话传输、连接池死锁与配置热重载问题。
 - 2026-12-08 [bug] 清单目标现在有可用的主机 key 信任流程（新增 `[ssh] host_key_policy`，默认 `ask`：确认一次指纹后自动记录），拒绝以退出码 126 给出确切的信任命令，不再误报为可重试的传输错误。
 - 2026-12-08 [feat] 新增 `xho host trust <目标>`：查看或记录目标的 SSH 主机 key（`--fingerprint` 固定指纹、`--replace` 在确认密钥变更后重新信任），经网关与 reverse proxy 同样可用。

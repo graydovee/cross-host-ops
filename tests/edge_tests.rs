@@ -119,6 +119,7 @@ fn edge_15_5_explicit_local_source_lookup() {
             identity_file: Some("/tmp/key".to_string()),
             password: None,
             shell: None,
+            os: None,
         },
     );
     let server_config = ServerConfigFile {

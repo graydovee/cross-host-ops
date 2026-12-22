@@ -7,7 +7,7 @@
 use clap::Parser;
 use proptest::prelude::*;
 
-use xho::cli::{ArunCli, ArunCommand};
+use xho::cli::{XhoCli, XhoCommand};
 
 // ---------------------------------------------------------------------------
 // Proptest strategies
@@ -64,7 +64,7 @@ proptest! {
     ///
     /// For any valid TARGET string T and any Vec<String> argv V (1–20 elements,
     /// arbitrary non-null content), parsing `["xho", "exec", T, "--", ...V]`
-    /// via `ArunCli::try_parse_from` SHALL produce a parsed result where
+    /// via `XhoCli::try_parse_from` SHALL produce a parsed result where
     /// `target == T` and `cmd == V` in exact element order and byte content,
     /// and the dispatch SHALL pass V directly as argv without sh -c wrapping.
     #[test]
@@ -82,10 +82,10 @@ proptest! {
         args.extend(argv.clone());
 
         // Parse via clap
-        let cli = ArunCli::try_parse_from(&args);
+        let cli = XhoCli::try_parse_from(&args);
         prop_assert!(
             cli.is_ok(),
-            "ArunCli::try_parse_from failed for args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for args {:?}: {:?}",
             args,
             cli.err()
         );
@@ -93,7 +93,7 @@ proptest! {
 
         // Extract the Exec variant and verify round-trip
         match cli.command {
-            ArunCommand::Exec { target: parsed_target, cmd, .. } => {
+            XhoCommand::Exec { target: parsed_target, cmd, .. } => {
                 // Assert target matches exactly
                 prop_assert_eq!(
                     &parsed_target, &target,
@@ -150,10 +150,10 @@ proptest! {
         ];
 
         // Parse via clap
-        let cli = ArunCli::try_parse_from(&args);
+        let cli = XhoCli::try_parse_from(&args);
         prop_assert!(
             cli.is_ok(),
-            "ArunCli::try_parse_from failed for args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for args {:?}: {:?}",
             args,
             cli.err()
         );
@@ -161,7 +161,7 @@ proptest! {
 
         // Extract the Exec variant and verify parsing
         match cli.command {
-            ArunCommand::Exec { target: parsed_target, cmd, .. } => {
+            XhoCommand::Exec { target: parsed_target, cmd, .. } => {
                 // Assert target matches exactly
                 prop_assert_eq!(
                     &parsed_target, &target,

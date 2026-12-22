@@ -1,5 +1,8 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tonic::{Status, Streaming};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -13,8 +16,124 @@ use crate::oversight::{
 use crate::protocol::{self, ServerEvent, rpc as proto_rpc};
 use crate::types::CopyDirection;
 
-use super::gateway::Route;
+use super::gateway::{GatewayKind, Route};
 use super::state::DaemonState;
+
+/// Default maximum time to wait for an interactive confirmation response when
+/// no explicit request timeout was specified.
+const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// RAII guard that aborts a spawned task if its owning scope exits early
+/// (e.g. client disconnect, timeout, or error before completion).
+pub(crate) struct AbortOnDrop(Option<AbortHandle>);
+
+impl AbortOnDrop {
+    pub(crate) fn new(handle: AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// RAII audit finalizer shared by `exec`, `copy`, and `open_session` RPCs.
+///
+/// Guarantees that every `"started"` audit record receives a matching terminal
+/// audit event with `duration_ms` populated — even on early `?` returns, client
+/// disconnects, or task aborts.
+pub(crate) struct OperationAuditFinalizer {
+    op_kind: OperationKind,
+    caller: Caller,
+    route: Route,
+    gateway_kind: Option<GatewayKind>,
+    execution_id: String,
+    target_input: Option<String>,
+    timeout_ms: Option<u64>,
+    started_at: Instant,
+    recorded: bool,
+}
+
+impl OperationAuditFinalizer {
+    pub(crate) fn new(
+        op_kind: OperationKind,
+        caller: Caller,
+        route: Route,
+        gateway_kind: Option<GatewayKind>,
+        execution_id: String,
+        target_input: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            op_kind,
+            caller,
+            route,
+            gateway_kind,
+            execution_id,
+            target_input,
+            timeout_ms,
+            started_at: Instant::now(),
+            recorded: false,
+        }
+    }
+
+    fn emit(&mut self, status: &'static str, exit_code: Option<i32>, error: Option<&str>) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        let mut event = audit_event_result(
+            self.op_kind,
+            &self.caller,
+            &self.route,
+            self.gateway_kind,
+            &self.execution_id,
+            self.target_input.as_deref(),
+            self.timeout_ms,
+            status,
+            exit_code,
+            error,
+        );
+        event.duration_ms = Some(self.started_at.elapsed().as_millis() as u64);
+        audit::record(&event);
+    }
+
+    pub(crate) fn record_completed(mut self, code: i32) {
+        self.emit("completed", Some(code), None);
+    }
+
+    pub(crate) fn record_timeout(mut self) {
+        self.emit("timeout", Some(124), Some("operation timed out"));
+    }
+
+    pub(crate) fn record_denied(mut self, reason: &str) {
+        self.emit("denied", None, Some(reason));
+    }
+
+    pub(crate) fn record_failed(mut self, error: &str) {
+        self.emit("failed", None, Some(error));
+    }
+
+    pub(crate) fn record_aborted(mut self, reason: &str) {
+        self.emit("aborted", None, Some(reason));
+    }
+}
+
+impl Drop for OperationAuditFinalizer {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.emit("aborted", None, Some("operation ended unexpectedly"));
+        }
+    }
+}
 
 /// Result of enforcing a review decision.
 pub(crate) enum Enforced {
@@ -28,6 +147,7 @@ pub(crate) async fn review_session_request(
     caller: &Caller,
     route: &Route,
     gateway_kind: Option<super::gateway::GatewayKind>,
+    execution_id: Option<&str>,
     session_kind: SessionKind,
     command_or_name: &str,
 ) -> Result<(), String> {
@@ -43,7 +163,7 @@ pub(crate) async fn review_session_request(
         caller,
         route,
         gateway_kind,
-        None,
+        execution_id,
         None,
         &detail,
     )
@@ -70,21 +190,23 @@ pub(crate) async fn run_review(
     detail: &OperationDetail<'_>,
 ) -> Enforced {
     let op_kind_str = kind.as_str();
-    let outcome = state
-        .oversight
-        .review(
-            config,
-            &Operation {
-                kind,
-                route,
-                gateway_kind,
-                caller,
-                detail: *detail,
-                execution_id,
-                timeout_ms,
-            },
-        )
-        .await;
+    let operation = Operation {
+        kind,
+        route,
+        gateway_kind,
+        caller,
+        detail: *detail,
+        execution_id,
+        timeout_ms,
+    };
+    let review_fut = state.oversight.review(config, &operation);
+    let outcome = match timeout_ms.filter(|&ms| ms > 0) {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), review_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => ReviewOutcome::Failed(anyhow!("review timed out after {ms}ms")),
+        },
+        None => review_fut.await,
+    };
 
     match outcome {
         ReviewOutcome::Skipped => Enforced::Proceed,
@@ -114,6 +236,38 @@ pub(crate) async fn run_review(
         ReviewOutcome::Decision(decision) => {
             run_decision(kind, caller, route, gateway_kind, execution_id, decision)
         }
+    }
+}
+
+/// Run AI review while racing against client stream disconnection (`sender.closed()`).
+/// Returns `Err` if the client disconnects before review finishes so the caller
+/// aborts instead of executing an orphaned command.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_review_cancellable<T>(
+    state: &DaemonState,
+    config: &AppConfig,
+    kind: OperationKind,
+    caller: &Caller,
+    route: &Route,
+    gateway_kind: Option<super::gateway::GatewayKind>,
+    execution_id: Option<&str>,
+    timeout_ms: Option<u64>,
+    detail: &OperationDetail<'_>,
+    sender: &mpsc::Sender<T>,
+) -> Result<Enforced> {
+    tokio::select! {
+        _ = sender.closed() => bail!("client receive stream closed during review"),
+        enforced = run_review(
+            state,
+            config,
+            kind,
+            caller,
+            route,
+            gateway_kind,
+            execution_id,
+            timeout_ms,
+            detail,
+        ) => Ok(enforced),
     }
 }
 
@@ -300,11 +454,20 @@ pub(crate) fn audit_session_op(
     audit::record(&event);
 }
 
+fn confirm_timeout_duration(timeout_ms: u64) -> Duration {
+    if timeout_ms > 0 {
+        Duration::from_millis(timeout_ms)
+    } else {
+        DEFAULT_CONFIRM_TIMEOUT
+    }
+}
+
 pub(crate) async fn wait_for_confirmation(
     execution_id: Uuid,
     inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
     sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
     reason: &str,
+    timeout_ms: u64,
 ) -> Result<()> {
     sender
         .send(Ok(protocol::server_event_to_rpc(
@@ -316,8 +479,14 @@ pub(crate) async fn wait_for_confirmation(
         .await
         .map_err(|_| anyhow!("client receive stream closed"))?;
 
-    let Some(message) = inbound.message().await? else {
-        bail!("client disconnected before confirmation");
+    let deadline = tokio::time::sleep(confirm_timeout_duration(timeout_ms));
+    let message = tokio::select! {
+        _ = sender.closed() => bail!("client receive stream closed before confirmation"),
+        _ = deadline => bail!("timed out waiting for execution confirmation"),
+        res = inbound.message() => match res? {
+            Some(msg) => msg,
+            None => bail!("client disconnected before confirmation"),
+        },
     };
 
     match message.request {
@@ -338,6 +507,7 @@ pub(crate) async fn wait_for_copy_confirmation(
     inbound: &mut Streaming<proto_rpc::CopyRequest>,
     sender: &mpsc::Sender<Result<proto_rpc::CopyResponse, Status>>,
     reason: &str,
+    timeout_ms: u64,
 ) -> Result<()> {
     sender
         .send(Ok(protocol::copy_confirm_required_response(
@@ -347,9 +517,16 @@ pub(crate) async fn wait_for_copy_confirmation(
         .await
         .map_err(|_| anyhow!("copy client stream closed"))?;
 
-    let Some(message) = inbound.message().await? else {
-        bail!("client disconnected before copy confirmation");
+    let deadline = tokio::time::sleep(confirm_timeout_duration(timeout_ms));
+    let message = tokio::select! {
+        _ = sender.closed() => bail!("copy client stream closed before confirmation"),
+        _ = deadline => bail!("timed out waiting for copy confirmation"),
+        res = inbound.message() => match res? {
+            Some(msg) => msg,
+            None => bail!("client disconnected before copy confirmation"),
+        },
     };
+
     match message.request {
         Some(proto_rpc::copy_request::Request::Confirm(confirm)) => {
             let response_id = protocol::parse_execution_id(&confirm.execution_id)?;

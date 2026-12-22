@@ -33,10 +33,13 @@ pub enum PathKind {
     Absolute,
     /// `foo/bar` — no leading root.
     Relative,
-    /// `C:\foo` — a Windows drive-absolute path. The drive letter is retained
-    /// so the path can be re-materialized on Windows (`C:\…`) or emitted as a
-    /// normalized `C:/…` wire string.
+    /// `C:\foo`, `C:/foo`, or `/C:/foo` — a Windows drive-absolute path. The
+    /// drive letter is retained so the path can be re-materialized on Windows
+    /// (`C:\…`), emitted as a normalized `C:/…` wire string, or formatted for
+    /// Win32-OpenSSH SFTP (`/C:/…`).
     WindowsDrive(char),
+    /// `\\server\share\foo` — a Windows UNC network share path.
+    WindowsUnc { server: String, share: String },
 }
 
 /// An OS-agnostic path held as ordered segments plus a kind.
@@ -54,16 +57,13 @@ pub struct NormalizedPath {
 impl NormalizedPath {
     /// Parse a path string with heuristic separator detection (no OS hint).
     ///
-    /// Separator rules:
-    /// - Only backslashes (no `/`) → backslash is the separator.
-    /// - Only forward slashes (no `\`) → forward slash is the separator.
-    /// - Both present → forward slash is the separator; backslashes are kept
-    ///   verbatim inside segments (so a segment may legitimately contain `\`).
-    ///
-    /// Prefix detection: `<letter>:[/\]` → `WindowsDrive`; `/…` → `Absolute`;
-    /// otherwise `Relative`. A leading `./` or `.\` is stripped.
+    /// Prefix detection:
+    /// - `\\server\share\…` → `WindowsUnc`
+    /// - `/<letter>:` / `/<letter>:/…` / `/<letter>:\…` → `WindowsDrive` (Win32-OpenSSH SFTP form)
+    /// - `<letter>:` / `<letter>:/…` / `<letter>:\…` → `WindowsDrive`
+    /// - `/…` → `Absolute`
+    /// - otherwise `Relative` (stripping a leading `./` or `.\`).
     pub fn from_str(s: &str) -> Self {
-        let s = s.trim();
         if s.is_empty() {
             return Self {
                 segments: Vec::new(),
@@ -71,18 +71,44 @@ impl NormalizedPath {
             };
         }
 
-        // Windows drive prefix: `C:\` or `C:/`.
+        // Windows UNC path: `\\server\share[\rest]`.
+        if let Some(rest) = s.strip_prefix(r"\\") {
+            let mut parts = split_windows_segments(rest).into_iter();
+            if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+                return Self {
+                    segments: parts.collect(),
+                    kind: PathKind::WindowsUnc { server, share },
+                };
+            }
+        }
+
         let bytes = s.as_bytes();
+
+        // Win32-OpenSSH SFTP canonical drive prefix: `/C:/…`, `/C:\…`, or `/C:`.
         if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            let drive = bytes[1].to_ascii_uppercase() as char;
+            let rest = &s[3..];
+            return Self {
+                segments: split_windows_segments(rest),
+                kind: PathKind::WindowsDrive(drive),
+            };
+        }
+
+        // Windows drive prefix: `C:\…`, `C:/…`, or bare `C:`.
+        if bytes.len() >= 2
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
         {
             let drive = bytes[0].to_ascii_uppercase() as char;
             let rest = &s[2..];
-            let segments = split_segments(rest);
             return Self {
-                segments,
+                segments: split_windows_segments(rest),
                 kind: PathKind::WindowsDrive(drive),
             };
         }
@@ -107,28 +133,102 @@ impl NormalizedPath {
         }
     }
 
-    /// Build from a local [`Path`], split authoritatively by the running OS's
-    /// `Path::components()`. This is the right entry point when the path came
-    /// from the local filesystem — `std::path` resolves the `\` ambiguity
-    /// (on Unix `foo\bar` is one segment; on Windows two).
-    pub fn from_local(path: &Path) -> Self {
-        use std::path::Component;
+    /// Build from a local [`Path`], rejecting non-UTF-8 path components instead
+    /// of silently dropping them.
+    pub fn try_from_local(path: &Path) -> Result<Self> {
+        use std::path::{Component, Prefix};
 
         let mut segments: Vec<String> = Vec::new();
         let mut kind = PathKind::Relative;
         for component in path.components() {
             match component {
-                Component::Prefix(prefix) => {
-                    // Windows drive letter (e.g. `C:`).
-                    if let Some(s) = prefix.as_os_str().to_str() {
-                        let s = s.trim_end_matches(':');
-                        if s.len() == 1 && s.chars().next().unwrap().is_ascii_alphabetic() {
-                            kind = PathKind::WindowsDrive(
-                                s.chars().next().unwrap().to_ascii_uppercase(),
-                            );
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        kind = PathKind::WindowsDrive((drive as char).to_ascii_uppercase());
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        let server = server
+                            .to_str()
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "local UNC path contains non-UTF-8 server: {}",
+                                    path.display()
+                                )
+                            })?
+                            .to_string();
+                        let share = share
+                            .to_str()
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "local UNC path contains non-UTF-8 share: {}",
+                                    path.display()
+                                )
+                            })?
+                            .to_string();
+                        kind = PathKind::WindowsUnc { server, share };
+                    }
+                    _ => {
+                        if let Some(s) = prefix.as_os_str().to_str() {
+                            let s = s.trim_end_matches(':');
+                            if s.len() == 1 && s.chars().next().unwrap().is_ascii_alphabetic() {
+                                kind = PathKind::WindowsDrive(
+                                    s.chars().next().unwrap().to_ascii_uppercase(),
+                                );
+                            }
                         }
                     }
+                },
+                Component::RootDir => {
+                    if matches!(kind, PathKind::Relative) {
+                        kind = PathKind::Absolute;
+                    }
                 }
+                Component::CurDir => {}
+                Component::ParentDir => segments.push("..".to_string()),
+                Component::Normal(name) => {
+                    let s = name.to_str().ok_or_else(|| {
+                        anyhow!("local path contains non-UTF-8 segment: {}", path.display())
+                    })?;
+                    segments.push(s.to_string());
+                }
+            }
+        }
+        Ok(Self { segments, kind })
+    }
+
+    /// Build from a local [`Path`], split authoritatively by the running OS's
+    /// `Path::components()`. Kept for backwards compatibility; prefer
+    /// [`Self::try_from_local`] so non-UTF-8 segments surface as errors.
+    pub fn from_local(path: &Path) -> Self {
+        use std::path::{Component, Prefix};
+
+        let mut segments: Vec<String> = Vec::new();
+        let mut kind = PathKind::Relative;
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        kind = PathKind::WindowsDrive((drive as char).to_ascii_uppercase());
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        if let (Some(server), Some(share)) = (server.to_str(), share.to_str()) {
+                            kind = PathKind::WindowsUnc {
+                                server: server.to_string(),
+                                share: share.to_string(),
+                            };
+                        }
+                    }
+                    _ => {
+                        if let Some(s) = prefix.as_os_str().to_str() {
+                            let s = s.trim_end_matches(':');
+                            if s.len() == 1 && s.chars().next().unwrap().is_ascii_alphabetic() {
+                                kind = PathKind::WindowsDrive(
+                                    s.chars().next().unwrap().to_ascii_uppercase(),
+                                );
+                            }
+                        }
+                    }
+                },
                 Component::RootDir => {
                     if matches!(kind, PathKind::Relative) {
                         kind = PathKind::Absolute;
@@ -151,9 +251,24 @@ impl NormalizedPath {
     pub fn to_local(&self) -> PathBuf {
         let mut pb = match &self.kind {
             PathKind::WindowsDrive(drive) => {
-                let mut s = String::from(*drive);
-                s.push(':');
-                PathBuf::from(s)
+                #[cfg(windows)]
+                {
+                    PathBuf::from(format!("{drive}:\\"))
+                }
+                #[cfg(not(windows))]
+                {
+                    PathBuf::from(format!("{drive}:/"))
+                }
+            }
+            PathKind::WindowsUnc { server, share } => {
+                #[cfg(windows)]
+                {
+                    PathBuf::from(format!("\\\\{server}\\{share}\\"))
+                }
+                #[cfg(not(windows))]
+                {
+                    PathBuf::from(format!("//{server}/{share}"))
+                }
             }
             PathKind::Absolute => {
                 #[cfg(windows)]
@@ -169,7 +284,14 @@ impl NormalizedPath {
         };
         for seg in &self.segments {
             if seg == ".." {
-                pb.pop();
+                if matches!(self.kind, PathKind::Relative)
+                    && (pb.as_os_str().is_empty()
+                        || pb.components().next_back() == Some(std::path::Component::ParentDir))
+                {
+                    pb.push("..");
+                } else {
+                    pb.pop();
+                }
             } else if !seg.is_empty() {
                 pb.push(seg);
             }
@@ -184,7 +306,22 @@ impl NormalizedPath {
             PathKind::WindowsDrive(drive) => {
                 out.push(*drive);
                 out.push(':');
+                if self.segments.is_empty() {
+                    out.push('/');
+                    return out;
+                }
                 // Each segment is prefixed with '/', so `C:` + `/foo` = `C:/foo`.
+                for seg in &self.segments {
+                    out.push('/');
+                    out.push_str(seg);
+                }
+                return out;
+            }
+            PathKind::WindowsUnc { server, share } => {
+                out.push_str("//");
+                out.push_str(server);
+                out.push('/');
+                out.push_str(share);
                 for seg in &self.segments {
                     out.push('/');
                     out.push_str(seg);
@@ -201,6 +338,26 @@ impl NormalizedPath {
             out.push_str(seg);
         }
         out
+    }
+
+    /// Emit the SFTP wire path. Windows drive paths use Win32-OpenSSH's
+    /// canonical leading-slash form (`/C:/Users/…`, `/C:/`); all other paths
+    /// use [`Self::to_string_normalized`].
+    pub fn to_sftp_path(&self) -> String {
+        match &self.kind {
+            PathKind::WindowsDrive(_) => format!("/{}", self.to_string_normalized()),
+            _ => self.to_string_normalized(),
+        }
+    }
+
+    /// True when this path represents a Windows drive root (`C:/`) or UNC
+    /// share root (`//server/share`) with no sub-segments — callers creating
+    /// remote ancestor directories must stop before attempting `mkdir` on it.
+    pub fn is_drive_root(&self) -> bool {
+        matches!(
+            self.kind,
+            PathKind::WindowsDrive(_) | PathKind::WindowsUnc { .. }
+        ) && self.segments.is_empty()
     }
 
     /// Append a segment (string join; does not use `Path::join`).
@@ -226,9 +383,12 @@ impl NormalizedPath {
         Some(clone)
     }
 
-    /// Whether the path is rooted (absolute or Windows drive).
+    /// Whether the path is rooted (absolute, Windows drive, or UNC share).
     pub fn is_absolute(&self) -> bool {
-        matches!(self.kind, PathKind::Absolute | PathKind::WindowsDrive(_))
+        matches!(
+            self.kind,
+            PathKind::Absolute | PathKind::WindowsDrive(_) | PathKind::WindowsUnc { .. }
+        )
     }
 
     /// Validate that this path is a *relative* wire path (no `..`, not rooted).
@@ -282,6 +442,55 @@ pub fn validate_wire_symlink_target(target: &str) -> Result<()> {
         bail!("copy frame symlink target must not be empty");
     }
     validate_wire_relative_path(target)
+}
+
+/// Validate that a relative wire path's segments are safe to materialize on a
+/// Windows filesystem (no reserved DOS device names, no illegal Windows
+/// filename characters, no trailing dots/spaces).
+#[allow(dead_code)] // used for Windows target/host materialization validation.
+pub fn validate_windows_materializable_path(path: &str) -> Result<()> {
+    for segment in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            bail!("path segment has trailing dot or space invalid on Windows: {segment:?}");
+        }
+        if segment
+            .chars()
+            .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            bail!("path segment contains character invalid on Windows: {segment:?}");
+        }
+        let stem = segment.split('.').next().unwrap_or(segment);
+        let upper = stem.to_ascii_uppercase();
+        let is_reserved = matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            bail!("path segment uses a Windows reserved device name: {segment:?}");
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +550,14 @@ pub async fn validate_upload_source(path: &Path, recursive: bool) -> Result<()> 
     Ok(())
 }
 
+/// Split a Windows path remainder on both `\` and `/` uniformly.
+fn split_windows_segments(s: &str) -> Vec<String> {
+    s.split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Split a separator-bearing string into segments per the heuristic:
 /// backslash-only → split on `\`; forward-slash present → split on `/` only.
 fn split_segments(s: &str) -> Vec<String> {
@@ -378,65 +595,131 @@ pub mod spec {
         pub path: NormalizedPath,
     }
 
-    /// Parse a `host:path` operand string.
+    /// Parse a `host:path` / `gw:host:path` / `user@host:path` operand string.
     ///
-    /// Returns `None` when `value` is a local path (e.g. `C:\Users\…` with no
-    /// host context). Otherwise splits at the colon whose right side begins a
-    /// path (starting with `/`, `~`, `<letter>:[/\]`, or a relative-segment
-    /// char) and whose left side is a valid `host[:host]` chain. Multi-hop
-    /// targets (`gw:host`) keep their interior colon on the left.
+    /// Returns `None` when `value` is a local path:
+    /// - Windows drive paths (`C:\…`, `C:/…`, `C:foo`, `C:~\foo`)
+    /// - Windows UNC paths (`\\server\share`)
+    /// - POSIX absolute paths (`/…`)
+    /// - Explicit relative local paths (`./…`, `.\…`, `../…`, `..\…`)
+    ///
+    /// Otherwise prefers the rightmost `:` (outside IPv6 `[...]`) whose right
+    /// side begins an unambiguous path (`/`, `~`, `<letter>:[/\]`, `./`, `.\`,
+    /// `../`, `..\`) and whose left side is a valid target chain. If none
+    /// matches, falls back to the rightmost `:` whose left side is a valid
+    /// multi-char target chain and right side is a non-empty relative path
+    /// (supporting `win:test.txt`, `grayd@192.168.5.127:Desktop\a.txt`,
+    /// `gw:win:sub/file`).
     pub fn parse_remote(value: &str) -> Option<RemoteSpec> {
-        // A bare Windows drive path (`C:\…` / `C:/…`) is a LOCAL path.
+        if value.is_empty() {
+            return None;
+        }
         let bytes = value.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+
+        // Reject unambiguous local paths first:
+        // - POSIX absolute `/...`
+        // - Windows UNC `\\...`
+        // - Explicit relative `./`, `.\`, `../`, `..\`
+        // - Windows drive-absolute or drive-relative (`C:\...`, `C:/...`, `C:foo`, `C:~\foo`)
+        if bytes[0] == b'/' || value.starts_with(r"\\") {
+            return None;
+        }
+        if value.starts_with("./")
+            || value.starts_with(r".\")
+            || value.starts_with("../")
+            || value.starts_with(r"..\")
         {
             return None;
         }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
 
-        // Find the host:path boundary: the LAST colon whose right side begins
-        // with an unambiguous path indicator (`/`, `~`, or `<letter>:[/\]`).
-        // We require an unambiguous indicator (not a bare relative segment) so
-        // that multi-hop targets like `gw:host:/p` keep their interior colon:
-        // the `/p` after `host:` is the path start, so the boundary is there.
-        // A Windows drive path `win-srv:C:\Users` splits at the drive colon's
-        // predecessor because `C:\…` is an unambiguous path start and no later
-        // colon has one.
-        let mut best: Option<usize> = None;
-        for (idx, _) in value.match_indices(':') {
-            let rest = &value[idx + 1..];
-            if rest.is_empty() {
+        // Collect all colon indices outside bracketed IPv6 literals (`[...]`).
+        let colons = colons_outside_brackets(value);
+        if colons.is_empty() {
+            return None;
+        }
+
+        // Pass 1: scan from right for the last colon whose right side starts
+        // with an unambiguous path indicator and whose left side is a valid target.
+        // Skip the colon inside a Windows drive prefix (`:<letter>:/` or `:<letter>:\`)
+        // so `win:C:/Users/...` splits at `win` rather than `win:C`.
+        for &idx in colons.iter().rev() {
+            if is_windows_drive_colon(value, idx) {
                 continue;
             }
-            if looks_like_unambiguous_path_start(rest) {
-                best = Some(idx);
+            let target = &value[..idx];
+            let rest = &value[idx + 1..];
+            if !rest.is_empty()
+                && looks_like_unambiguous_path_start(rest)
+                && is_valid_target(target)
+            {
+                return Some(RemoteSpec {
+                    target: target.to_string(),
+                    path: NormalizedPath::from_str(rest),
+                });
             }
         }
-        let colon_pos = best?;
-        let target = &value[..colon_pos];
-        let path_str = &value[colon_pos + 1..];
-        if !is_valid_target(target) || path_str.is_empty() {
+
+        // Pass 2: fallback for relative remote paths (`win:file.txt`,
+        // `grayd@192.168.5.127:Desktop\a.txt`, `gw:win:sub/file`). Split at
+        // the rightmost colon where the left side is a valid target chain.
+        let &last_colon = colons.last()?;
+        let target = &value[..last_colon];
+        let rest = &value[last_colon + 1..];
+        if rest.is_empty() || !is_valid_target(target) {
             return None;
         }
         Some(RemoteSpec {
             target: target.to_string(),
-            path: NormalizedPath::from_str(path_str),
+            path: NormalizedPath::from_str(rest),
         })
     }
 
+    fn colons_outside_brackets(s: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut in_brackets = false;
+        for (idx, b) in s.bytes().enumerate() {
+            match b {
+                b'[' => in_brackets = true,
+                b']' => in_brackets = false,
+                b':' if !in_brackets => out.push(idx),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// True when the colon at `colon_idx` is the drive-letter separator of a
+    /// remote Windows path (`:<letter>:/...` or `:<letter>:\...`) rather than
+    /// a target/path delimiter.
+    fn is_windows_drive_colon(value: &str, colon_idx: usize) -> bool {
+        let bytes = value.as_bytes();
+        colon_idx >= 2
+            && bytes[colon_idx - 2] == b':'
+            && bytes[colon_idx - 1].is_ascii_alphabetic()
+            && bytes
+                .get(colon_idx + 1)
+                .is_some_and(|&b| b == b'/' || b == b'\\')
+    }
+
     /// Whether a string begins with an unambiguous path indicator:
-    /// `/` (POSIX absolute), `~` (home), or `<letter>:[/\]` (Windows drive).
-    /// A bare relative segment is NOT considered unambiguous, so multi-hop
-    /// targets like `gw:host:/p` keep their interior `host` segment on the
-    /// target side.
+    /// `/` (POSIX absolute or Win32-OpenSSH `/C:/…`), `~` (home),
+    /// `<letter>:[/\]` (Windows drive), or `./` / `.\` / `../` / `..\`.
     fn looks_like_unambiguous_path_start(s: &str) -> bool {
         let bytes = s.as_bytes();
         if bytes.is_empty() {
             return false;
         }
         if bytes[0] == b'/' || bytes[0] == b'~' {
+            return true;
+        }
+        if s.starts_with("./")
+            || s.starts_with(r".\")
+            || s.starts_with("../")
+            || s.starts_with(r"..\")
+        {
             return true;
         }
         // `<letter>:\` or `<letter>:/`
@@ -446,8 +729,8 @@ pub mod spec {
             && (bytes[2] == b'\\' || bytes[2] == b'/')
     }
 
-    /// A target is a non-empty chain of `host[:host]` segments where each
-    /// segment matches `[A-Za-z0-9._-]`. It must not contain `/` or `\`.
+    /// A target is a non-empty chain of `[user@]host` hops separated by `:`
+    /// (allowing bracketed IPv6 hosts `[::1]`). It must not contain `/` or `\`.
     fn is_valid_target(target: &str) -> bool {
         if target.is_empty() || target == "." || target == ".." {
             return false;
@@ -455,9 +738,52 @@ pub mod spec {
         if target.contains('/') || target.contains('\\') {
             return false;
         }
-        target
-            .split(':')
-            .all(|seg| !seg.is_empty() && seg.chars().all(is_host_char))
+        // Split hops on colons outside `[...]` brackets.
+        let mut hops = Vec::new();
+        let mut start = 0usize;
+        let mut in_brackets = false;
+        for (idx, b) in target.bytes().enumerate() {
+            match b {
+                b'[' => in_brackets = true,
+                b']' => in_brackets = false,
+                b':' if !in_brackets => {
+                    hops.push(&target[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if in_brackets {
+            return false;
+        }
+        hops.push(&target[start..]);
+        hops.iter().all(|hop| is_valid_hop(hop))
+    }
+
+    fn is_valid_hop(hop: &str) -> bool {
+        if hop.is_empty() {
+            return false;
+        }
+        let host = match hop.split_once('@') {
+            Some((user, host)) => {
+                if user.is_empty() || !user.chars().all(is_host_char) {
+                    return false;
+                }
+                host
+            }
+            None => hop,
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        } else {
+            host.chars().all(is_host_char)
+        }
     }
 
     fn is_host_char(c: char) -> bool {
@@ -475,7 +801,7 @@ pub mod local {
     use anyhow::{Result, anyhow};
     use home::home_dir;
 
-    /// `~`-expansion of a config path string (`~` → home, `~/x` → home/x).
+    /// `~`-expansion of a config path string (`~` → home, `~/x` or `~\x` → home/x).
     pub fn expand_tilde(value: &str) -> Result<String> {
         if value == "~" {
             return Ok(home_dir()
@@ -483,12 +809,15 @@ pub mod local {
                 .display()
                 .to_string());
         }
-        if let Some(rest) = value.strip_prefix("~/") {
-            return Ok(home_dir()
-                .ok_or_else(|| anyhow!("home directory not found"))?
-                .join(rest)
-                .display()
-                .to_string());
+        if let Some(rest) = value
+            .strip_prefix("~/")
+            .or_else(|| value.strip_prefix(r"~\"))
+        {
+            let mut joined = home_dir().ok_or_else(|| anyhow!("home directory not found"))?;
+            for seg in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                joined.push(seg);
+            }
+            return Ok(joined.display().to_string());
         }
         Ok(value.to_string())
     }
@@ -563,10 +892,6 @@ pub mod local {
 pub mod quote {
     pub fn shell_quote(arg: &str) -> String {
         crate::daemon::shell::shell_quote(arg)
-    }
-
-    pub fn shell_basename(name: &str) -> &str {
-        crate::daemon::shell::shell_basename(name)
     }
 }
 
@@ -760,8 +1085,14 @@ mod tests {
 
     #[test]
     fn shell_basename_works() {
-        assert_eq!(quote::shell_basename("/usr/bin/bash"), "bash");
-        assert_eq!(quote::shell_basename(r"C:\dir\cmd.exe"), "cmd.exe");
+        assert_eq!(
+            crate::daemon::shell::shell_basename("/usr/bin/bash"),
+            "bash"
+        );
+        assert_eq!(
+            crate::daemon::shell::shell_basename(r"C:\dir\cmd.exe"),
+            "cmd.exe"
+        );
     }
 
     // --- local ---
@@ -778,5 +1109,153 @@ mod tests {
         assert!(local::default_config_path().ends_with(".xho/config.toml"));
         assert!(local::default_known_hosts_path().ends_with(".xho/known_hosts"));
         assert_eq!(local::default_tcp_lock_file(), "~/.xho/xhod.tcp");
+    }
+
+    #[test]
+    fn windows_drive_and_sftp_forms_normalize_and_materialize() {
+        let win = NormalizedPath::from_str(r"C:\Users\grayd\a.txt");
+        assert_eq!(win, segs(&["Users", "grayd", "a.txt"], WindowsDrive('C')));
+        assert_eq!(win.to_string_normalized(), "C:/Users/grayd/a.txt");
+        assert_eq!(win.to_sftp_path(), "/C:/Users/grayd/a.txt");
+
+        // Win32-OpenSSH SFTP leading-slash drive form.
+        let sftp_win = NormalizedPath::from_str("/C:/Users/grayd/a.txt");
+        assert_eq!(sftp_win, win);
+
+        // Mixed separators inside a Windows drive path.
+        let mixed = NormalizedPath::from_str(r"c:\Users/grayd\sub/file.bin");
+        assert_eq!(
+            mixed,
+            segs(&["Users", "grayd", "sub", "file.bin"], WindowsDrive('C'))
+        );
+
+        // Empty drive root emits `C:/` (never drive-relative `C:`) and is_drive_root.
+        let root = NormalizedPath::from_str(r"C:\");
+        assert!(root.is_drive_root());
+        assert_eq!(root.to_string_normalized(), "C:/");
+        assert_eq!(root.to_sftp_path(), "/C:/");
+
+        // `to_local` never emits drive-relative `C:Users`.
+        let local_str = win.to_local().to_string_lossy().to_string();
+        #[cfg(windows)]
+        assert_eq!(local_str, r"C:\Users\grayd\a.txt");
+        #[cfg(not(windows))]
+        assert_eq!(local_str, "C:/Users/grayd/a.txt");
+    }
+
+    #[test]
+    fn windows_unc_paths_parse_and_roundtrip() {
+        let unc = NormalizedPath::from_str(r"\\filesrv\share\dir\a.txt");
+        assert_eq!(
+            unc.kind,
+            WindowsUnc {
+                server: "filesrv".to_string(),
+                share: "share".to_string(),
+            }
+        );
+        assert_eq!(unc.segments, vec!["dir", "a.txt"]);
+        assert!(unc.is_absolute());
+        assert!(!unc.is_drive_root());
+        assert_eq!(unc.to_string_normalized(), "//filesrv/share/dir/a.txt");
+
+        let unc_root = NormalizedPath::from_str(r"\\filesrv\share");
+        assert!(unc_root.is_drive_root());
+        assert_eq!(unc_root.to_string_normalized(), "//filesrv/share");
+    }
+
+    #[test]
+    fn parse_remote_handles_windows_targets_user_at_host_and_relative_paths() {
+        // user@ip + Windows drive path (both backslash and forward-slash forms)
+        let r = spec::parse_remote(r"grayd@192.168.5.127:C:\Users\grayd\a.txt").unwrap();
+        assert_eq!(r.target, "grayd@192.168.5.127");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "a.txt"], WindowsDrive('C'))
+        );
+
+        let r = spec::parse_remote("grayd@192.168.5.127:C:/Users/grayd/b.txt").unwrap();
+        assert_eq!(r.target, "grayd@192.168.5.127");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "b.txt"], WindowsDrive('C'))
+        );
+
+        // Single-hop and multi-hop forward-slash Windows drive paths (must not
+        // mis-split as target="win:C", path="/Users/...").
+        let r = spec::parse_remote("win:C:/Users/grayd/b.txt").unwrap();
+        assert_eq!(r.target, "win");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "b.txt"], WindowsDrive('C'))
+        );
+
+        let r = spec::parse_remote("gw:win:C:/Users/grayd/b.txt").unwrap();
+        assert_eq!(r.target, "gw:win");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "b.txt"], WindowsDrive('C'))
+        );
+
+        // Win32-OpenSSH leading-slash SFTP drive form.
+        let r = spec::parse_remote("win:/C:/Users/grayd/c.txt").unwrap();
+        assert_eq!(r.target, "win");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "c.txt"], WindowsDrive('C'))
+        );
+
+        // multi-hop + Windows backslash drive path
+        let r = spec::parse_remote(r"gw:winhost:C:\Users\grayd\a.txt").unwrap();
+        assert_eq!(r.target, "gw:winhost");
+        assert_eq!(
+            r.path,
+            segs(&["Users", "grayd", "a.txt"], WindowsDrive('C'))
+        );
+
+        // relative remote paths
+        let r = spec::parse_remote("win:test.txt").unwrap();
+        assert_eq!(r.target, "win");
+        assert_eq!(r.path, segs(&["test.txt"], Relative));
+
+        let r = spec::parse_remote(r"grayd@192.168.5.127:Desktop\a.txt").unwrap();
+        assert_eq!(r.target, "grayd@192.168.5.127");
+        assert_eq!(r.path, segs(&["Desktop", "a.txt"], Relative));
+
+        let r = spec::parse_remote("gw:win:sub/file").unwrap();
+        assert_eq!(r.target, "gw:win");
+        assert_eq!(r.path, segs(&["sub", "file"], Relative));
+
+        // IPv6 host
+        let r = spec::parse_remote("[::1]:/tmp/x").unwrap();
+        assert_eq!(r.target, "[::1]");
+        assert_eq!(r.path, segs(&["tmp", "x"], Absolute));
+
+        // Local paths must return None
+        assert!(spec::parse_remote(r"C:foo").is_none());
+        assert!(spec::parse_remote(r"C:~\foo").is_none());
+        assert!(spec::parse_remote(r"\\server\share\a.txt").is_none());
+        assert!(spec::parse_remote("./foo:bar").is_none());
+        assert!(spec::parse_remote(r".\foo:bar").is_none());
+        assert!(spec::parse_remote("../foo:bar").is_none());
+    }
+
+    #[test]
+    fn expand_tilde_handles_backslash_and_forward_slash() {
+        let forward = local::expand_tilde("~/.ssh/id_ed25519").unwrap();
+        let backward = local::expand_tilde(r"~\.ssh\id_ed25519").unwrap();
+        assert_eq!(forward, backward);
+        assert!(!backward.starts_with('~'));
+    }
+
+    #[test]
+    fn windows_materializable_path_validation_rejects_reserved_and_illegal_chars() {
+        assert!(validate_windows_materializable_path("dir/safe_file.txt").is_ok());
+        assert!(validate_windows_materializable_path("dir/CON").is_err());
+        assert!(validate_windows_materializable_path("dir/nul.txt").is_err());
+        assert!(validate_windows_materializable_path("dir/COM1").is_err());
+        assert!(validate_windows_materializable_path("dir/a:b").is_err());
+        assert!(validate_windows_materializable_path("dir/a?b").is_err());
+        assert!(validate_windows_materializable_path("dir/trailing.").is_err());
+        assert!(validate_windows_materializable_path("dir/trailing ").is_err());
     }
 }

@@ -230,9 +230,19 @@ impl SessionWriter {
     }
 }
 
+/// Bounded capacity for [`SessionStream`] event channels, enforcing
+/// end-to-end backpressure from slow consumers back to the transport.
+pub(crate) const SESSION_EVENT_CHANNEL_CAPACITY: usize = 128;
+
+/// Construct a bounded event sender paired with a [`SessionStream`].
+pub(crate) fn session_event_channel() -> (mpsc::Sender<SessionEvent>, SessionStream) {
+    let (tx, rx) = mpsc::channel::<SessionEvent>(SESSION_EVENT_CHANNEL_CAPACITY);
+    (tx, SessionStream { rx })
+}
+
 /// The read half of a session: yields events until the session ends.
 pub struct SessionStream {
-    pub(crate) rx: mpsc::UnboundedReceiver<SessionEvent>,
+    pub(crate) rx: mpsc::Receiver<SessionEvent>,
 }
 
 impl SessionStream {
@@ -253,10 +263,10 @@ pub trait TargetSession: Send {
 }
 
 /// Build an "unsupported" error for a transport that cannot realize an
-/// operation. Callers classify transport-level failures themselves; this is
-/// the canonical "this transport does not support X" error.
+/// operation. Carries the canonical `[unsupported]` prefix so downstream error
+/// classifiers map it cleanly to `ErrorKind::Unsupported`.
 pub fn unsupported(what: &str) -> anyhow::Error {
-    anyhow::anyhow!("unsupported operation for this transport: {what}")
+    anyhow::anyhow!("[unsupported] unsupported operation for this transport: {what}")
 }
 
 use anyhow::anyhow;
@@ -274,9 +284,37 @@ use super::gateway::{Capabilities, Route};
 pub struct InteractiveHandle {
     pub stdin_tx: mpsc::Sender<Vec<u8>>,
     pub resize_tx: mpsc::Sender<(u32, u32)>,
-    pub stdout_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub stdout_rx: mpsc::Receiver<Vec<u8>>,
     pub exit_rx: oneshot::Receiver<i32>,
     pub abort_handles: Vec<AbortHandle>,
+}
+
+impl Drop for InteractiveHandle {
+    fn drop(&mut self) {
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+    }
+}
+
+/// RAII guard that aborts a spawned task if the owning future is dropped or
+/// cancelled before completion.
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Convert a typed [`super::gateway::GatewayError`] into an `anyhow::Error`
+/// that preserves both the formatted user message (`Display`) and the original
+/// typed `GatewayError` in its error chain for structured downcasting.
+fn wrap_gateway_error(error: super::gateway::GatewayError) -> anyhow::Error {
+    let message = error.user_message();
+    anyhow::Error::new(error).context(message)
 }
 
 /// Resolve a route's gateway and confirm it advertises `needed`. Every consumer
@@ -289,13 +327,20 @@ async fn gateway_with_capability(
     let gateway = state
         .find_gateway_any(&route.gateway_name)
         .await
-        .ok_or_else(|| anyhow!("gateway '{}' not found", route.gateway_name))?;
+        .ok_or_else(|| {
+            wrap_gateway_error(super::gateway::GatewayError::resolution(anyhow!(
+                "gateway '{}' not found",
+                route.gateway_name
+            )))
+        })?;
     if !gateway.capabilities().contains(needed) {
-        return Err(unsupported(&format!(
-            "gateway '{}' ({}) does not support this operation",
-            gateway.name(),
-            gateway.kind()
-        )));
+        return Err(wrap_gateway_error(
+            super::gateway::GatewayError::unsupported(anyhow!(
+                "gateway '{}' ({}) does not support this operation",
+                gateway.name(),
+                gateway.kind()
+            )),
+        ));
     }
     Ok(gateway)
 }
@@ -309,7 +354,7 @@ pub async fn copy_via_session(state: &DaemonState, route: &Route, spec: CopySpec
     gateway
         .copy(&route.end_target, spec)
         .await
-        .map_err(|e| anyhow!("{}", e.user_message()))
+        .map_err(wrap_gateway_error)
 }
 
 /// Validate CLI resume hints against remote partial-upload state; returns
@@ -325,7 +370,7 @@ pub async fn probe_upload_resume(
     gateway
         .probe_upload_resume(&route.end_target, spec)
         .await
-        .map_err(|e| anyhow!("{}", e.user_message()))
+        .map_err(wrap_gateway_error)
 }
 
 /// Open a bare [`TargetSession`] to a target. This is the single entry point the
@@ -339,7 +384,7 @@ pub async fn open_target_session(
     gateway
         .open_session(&route.end_target)
         .await
-        .map_err(|e| anyhow!("{}", e.user_message()))
+        .map_err(wrap_gateway_error)
 }
 
 /// Open a `TargetSession` for the CLI exec path plus the command string to run.
@@ -369,7 +414,7 @@ pub async fn open_exec_session(
             allocate_pty,
         )
         .await
-        .map_err(|e| anyhow!("{}", e.user_message()))
+        .map_err(wrap_gateway_error)
 }
 
 /// Drive a `TargetSession` for a non-interactive exec: optional PTY, exec,
@@ -381,7 +426,7 @@ pub async fn drive_exec(
     tty: bool,
     cols: u32,
     rows: u32,
-    sender: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    sender: tokio::sync::mpsc::Sender<ServerEvent>,
     mut stdin_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 ) -> Result<i32> {
     let (writer, mut stream) = sess.split();
@@ -395,58 +440,73 @@ pub async fn drive_exec(
     writer.exec_spec(&spec).await?;
     // Stdin forwarding runs as its own task: a parked `write_stdin` (remote
     // stopped reading stdin) must not stop event consumption below, or the
-    // remote can never drain its output and resume.
-    let stdin_task = if let Some(mut stdin_rx) = stdin_rx.take() {
-        Some(tokio::spawn(async move {
+    // remote can never drain its output and resume. Wrapped in `AbortOnDrop` so
+    // cancelling/aborting `drive_exec` never leaves the stdin task detached.
+    let _stdin_guard = if let Some(mut stdin_rx) = stdin_rx.take() {
+        let task = tokio::spawn(async move {
             while let Some(d) = stdin_rx.recv().await {
                 if writer.write_stdin(&d).await.is_err() {
                     return;
                 }
             }
             let _ = writer.eof().await;
-        }))
+        });
+        AbortOnDrop(Some(task.abort_handle()))
     } else {
         // No stdin channel — signal EOF immediately so the session's spawned
         // exec task knows not to wait for stdin data.
         let _ = writer.eof().await;
         drop(writer);
-        None
+        AbortOnDrop(None)
     };
-    let mut exit_code = 255;
+    // Buffer ExitStatus/ExitSignal until EOF or stream close so trailing
+    // stdout/stderr delivered after exit-status (common on Win32-OpenSSH
+    // ConPTY) is never truncated.
+    let mut pending_exit: Option<i32> = None;
+    let mut saw_eof = false;
     while let Some(ev) = stream.next().await {
         match ev {
             SessionEvent::Stdout(d) => {
-                let _ = sender.send(ServerEvent::Stdout { data: d });
+                if sender.send(ServerEvent::Stdout { data: d }).await.is_err() {
+                    break;
+                }
             }
             SessionEvent::Stderr(d) => {
-                let _ = sender.send(ServerEvent::Stderr { data: d });
+                if sender.send(ServerEvent::Stderr { data: d }).await.is_err() {
+                    break;
+                }
             }
             SessionEvent::ExitStatus(c) => {
-                exit_code = c;
-                break;
+                pending_exit = Some(c);
+                if saw_eof {
+                    break;
+                }
             }
             SessionEvent::ExitSignal(s) => {
-                let _ = sender.send(ServerEvent::Stderr {
-                    data: format!("killed by signal {s}\n").into_bytes(),
-                });
-                exit_code = 255;
-                break;
+                let _ = sender
+                    .send(ServerEvent::Stderr {
+                        data: format!("killed by signal {s}\n").into_bytes(),
+                    })
+                    .await;
+                pending_exit = Some(255);
+                if saw_eof {
+                    break;
+                }
             }
             // EOF only closes the output side. SSH may deliver exit-status
-            // after EOF, so keep consuming events until the session closes.
-            SessionEvent::Eof => continue,
-            SessionEvent::HostKeyRejected { message } => {
-                if let Some(t) = stdin_task {
-                    t.abort();
+            // after EOF, or trailing data after exit-status before EOF.
+            SessionEvent::Eof => {
+                saw_eof = true;
+                if pending_exit.is_some() {
+                    break;
                 }
+            }
+            SessionEvent::HostKeyRejected { message } => {
                 return Err(anyhow!(message));
             }
         }
     }
-    if let Some(t) = stdin_task {
-        t.abort();
-    }
-    Ok(exit_code)
+    Ok(pending_exit.unwrap_or(255))
 }
 
 /// Drive a `TargetSession` for an interactive (`xho exec -it`) session: request
@@ -472,7 +532,7 @@ pub async fn drive_interactive(
 
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(32);
     let (resize_tx, mut resize_rx) = mpsc::channel::<(u32, u32)>(8);
-    let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(SESSION_EVENT_CHANNEL_CAPACITY);
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
 
     // Input forwarding (stdin + resize) runs as its own task so a parked
@@ -480,47 +540,62 @@ pub async fn drive_interactive(
     // independence the transport drivers guarantee.
     let writer2 = writer.clone();
     let input_task = tokio::spawn(async move {
+        let mut resize_open = true;
         loop {
             tokio::select! {
                 stdin = stdin_rx.recv() => match stdin {
                     Some(d) => { if writer.write_stdin(&d).await.is_err() { break; } }
                     None => { let _ = writer.eof().await; break; }
                 },
-                resize = resize_rx.recv() => {
-                    if let Some((c, r)) = resize { let _ = writer.window_change(c, r).await; }
-                }
+                resize = resize_rx.recv(), if resize_open => match resize {
+                    Some((c, r)) => { let _ = writer.window_change(c, r).await; }
+                    None => { resize_open = false; }
+                },
             }
         }
     });
     let task = tokio::spawn(async move {
         let _ = writer2;
+        let mut pending_exit: Option<i32> = None;
+        let mut saw_eof = false;
         while let Some(ev) = stream.next().await {
             match ev {
                 SessionEvent::Stdout(d) => {
-                    if stdout_tx.send(d).is_err() {
+                    if stdout_tx.send(d).await.is_err() {
                         break;
                     }
                 }
                 SessionEvent::Stderr(d) => {
-                    let _ = stdout_tx.send(d);
+                    if stdout_tx.send(d).await.is_err() {
+                        break;
+                    }
                 }
                 SessionEvent::ExitStatus(c) => {
-                    let _ = exit_tx.send(c);
-                    return;
+                    pending_exit = Some(c);
+                    if saw_eof {
+                        break;
+                    }
                 }
                 SessionEvent::ExitSignal(_) => {
-                    let _ = exit_tx.send(255);
-                    return;
+                    pending_exit = Some(255);
+                    if saw_eof {
+                        break;
+                    }
                 }
-                SessionEvent::Eof => continue,
+                SessionEvent::Eof => {
+                    saw_eof = true;
+                    if pending_exit.is_some() {
+                        break;
+                    }
+                }
                 SessionEvent::HostKeyRejected { message } => {
-                    let _ = stdout_tx.send(format!("{message}\n").into_bytes());
+                    let _ = stdout_tx.send(format!("{message}\n").into_bytes()).await;
                     let _ = exit_tx.send(255);
                     return;
                 }
             }
         }
-        let _ = exit_tx.send(255);
+        let _ = exit_tx.send(pending_exit.unwrap_or(255));
     });
     let input_abort = input_task.abort_handle();
     Ok(InteractiveHandle {
@@ -530,4 +605,179 @@ pub async fn drive_interactive(
         exit_rx,
         abort_handles: vec![task.abort_handle(), input_abort],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct ScriptedSession {
+        events: Vec<SessionEvent>,
+    }
+
+    impl TargetSession for ScriptedSession {
+        fn split(self: Box<Self>) -> (SessionWriter, SessionStream) {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+            let (ev_tx, stream) = session_event_channel();
+            let events = self.events;
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        SessionCommand::Pty { reply, .. }
+                        | SessionCommand::Env { reply, .. }
+                        | SessionCommand::Exec { reply, .. }
+                        | SessionCommand::ExecDirect { reply, .. }
+                        | SessionCommand::ExecShell { reply, .. }
+                        | SessionCommand::Shell { reply, .. }
+                        | SessionCommand::Subsystem { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                for ev in events {
+                    if ev_tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (SessionWriter { tx: cmd_tx }, stream)
+        }
+    }
+
+    /// Regression for Win32-OpenSSH ConPTY: trailing stdout delivered after
+    /// `ExitStatus` and before `Eof` must not be truncated.
+    #[tokio::test]
+    async fn drive_exec_drains_trailing_output_after_exit_status_before_eof() {
+        let sess: Box<dyn TargetSession> = Box::new(ScriptedSession {
+            events: vec![
+                SessionEvent::Stdout(b"head-".to_vec()),
+                SessionEvent::ExitStatus(42),
+                SessionEvent::Stdout(b"tail".to_vec()),
+                SessionEvent::Eof,
+            ],
+        });
+        let (tx, mut rx) = mpsc::channel(128);
+        let code = drive_exec(
+            sess,
+            crate::daemon::shell::SessionExecSpec::Command("echo".to_string()),
+            false,
+            0,
+            0,
+            tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 42);
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerEvent::Stdout { data } = ev {
+                out.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(out, b"head-tail");
+    }
+
+    /// Standard RFC 4254 order: `Eof` arrives before `ExitStatus`.
+    #[tokio::test]
+    async fn drive_exec_handles_eof_before_exit_status() {
+        let sess: Box<dyn TargetSession> = Box::new(ScriptedSession {
+            events: vec![
+                SessionEvent::Stdout(b"ok".to_vec()),
+                SessionEvent::Eof,
+                SessionEvent::ExitStatus(0),
+            ],
+        });
+        let (tx, mut rx) = mpsc::channel(128);
+        let code = drive_exec(
+            sess,
+            crate::daemon::shell::SessionExecSpec::Command("echo".to_string()),
+            false,
+            0,
+            0,
+            tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerEvent::Stdout { data } = ev {
+                out.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(out, b"ok");
+    }
+
+    /// Regression for P0 busy-spin: dropping `resize_tx` while `stdin_tx` stays
+    /// open must not spin `drive_interactive`'s input task or stall stdin.
+    #[tokio::test]
+    async fn drive_interactive_dropping_resize_does_not_spin() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (ev_tx, stream) = session_event_channel();
+        let echo_task = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    SessionCommand::Pty { reply, .. } | SessionCommand::Shell { reply } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    SessionCommand::Data { bytes } => {
+                        let _ = ev_tx.send(SessionEvent::Stdout(bytes)).await;
+                    }
+                    SessionCommand::Eof => {
+                        let _ = ev_tx.send(SessionEvent::ExitStatus(0)).await;
+                        let _ = ev_tx.send(SessionEvent::Eof).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        struct EchoSession(Option<SessionWriter>, Option<SessionStream>);
+        impl TargetSession for EchoSession {
+            fn split(mut self: Box<Self>) -> (SessionWriter, SessionStream) {
+                (self.0.take().unwrap(), self.1.take().unwrap())
+            }
+        }
+
+        let mut handle = drive_interactive(
+            Box::new(EchoSession(
+                Some(SessionWriter { tx: cmd_tx }),
+                Some(stream),
+            )),
+            None,
+            80,
+            24,
+        )
+        .await
+        .unwrap();
+
+        // Drop the real resize_tx early while stdin_tx stays open.
+        let (dummy_resize, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut handle.resize_tx, dummy_resize));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        handle.stdin_tx.send(b"hello".to_vec()).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), handle.stdout_rx.recv())
+            .await
+            .expect("stdout timed out after resize_tx drop")
+            .expect("stdout closed prematurely");
+        assert_eq!(received, b"hello");
+
+        // Close stdin_tx while keeping handle alive to observe exit_rx.
+        let (dummy_stdin, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut handle.stdin_tx, dummy_stdin));
+        let code = tokio::time::timeout(Duration::from_secs(2), &mut handle.exit_rx)
+            .await
+            .expect("exit timed out")
+            .unwrap();
+        assert_eq!(code, 0);
+        drop(handle);
+        let _ = echo_task.await;
+    }
 }

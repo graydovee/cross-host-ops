@@ -1,3 +1,5 @@
+use std::path::Path;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
     unsafe {
@@ -13,10 +15,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // builds) so compilation never breaks.
     let version = git_describe_version();
     println!("cargo:rustc-env=XHO_BUILD_VERSION={version}");
-    // Re-run when HEAD moves (new commit, branch switch). Tags fetched without
-    // a new commit are a known gap — workaround: `cargo clean` or touch build.rs.
-    println!("cargo:rerun-if-changed=.git/HEAD");
+
+    // Watch `.git/HEAD`, the active branch ref (when HEAD is symbolic), and
+    // `.git/packed-refs` so new commits and tag updates trigger a rebuild of
+    // `XHO_BUILD_VERSION` without needing `cargo clean`.
+    emit_git_rerun_hints();
     Ok(())
+}
+
+fn emit_git_rerun_hints() {
+    let head_path = Path::new(".git/HEAD");
+    if head_path.exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(contents) = std::fs::read_to_string(head_path)
+            && let Some(ref_rel) = contents.trim().strip_prefix("ref: ")
+        {
+            let ref_path = Path::new(".git").join(ref_rel);
+            if ref_path.exists() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
+    }
+    let packed_refs = Path::new(".git/packed-refs");
+    if packed_refs.exists() {
+        println!("cargo:rerun-if-changed=.git/packed-refs");
+    }
 }
 
 /// Return the build version: `git describe` output with the leading `v`

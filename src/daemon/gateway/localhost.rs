@@ -4,7 +4,7 @@
 // the sftp subsystem is served by spawning the OS `sftp-server`. This gives the
 // transparent proxy and `xho cp` a uniform path to the local host (`_self`).
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::path::PathBuf;
 
@@ -12,8 +12,8 @@ use crate::config::DirectAuth;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::local::LocalSession;
 use crate::daemon::shell::{
-    SessionExecSpec, build_interactive_shell_command, build_remote_command, resolve_shell,
-    shell_flags,
+    SessionExecSpec, ShellDialect, build_interactive_shell_command, build_remote_command,
+    build_remote_command_for_dialect, resolve_local_shell, safe_local_shell_path, shell_flags,
 };
 use crate::protocol::ServerListRow;
 use crate::types::ServerListSource;
@@ -128,34 +128,54 @@ impl Gateway for LocalhostGateway {
         allocate_pty: bool,
     ) -> Result<(Box<dyn TargetSession>, SessionExecSpec), GatewayError> {
         let cli_shell = (!shell.is_empty()).then_some(shell);
-        let eff_shell =
-            resolve_shell(cli_shell, no_shell, Some(self.shell.as_str()), "").unwrap_or_default();
+        if !no_shell
+            && let Some(name) = cli_shell
+            && name != "false"
+            && safe_local_shell_path(name).is_none()
+        {
+            return Err(GatewayError::execution(anyhow!(
+                "invalid or unsafe --shell value: {name:?}"
+            )));
+        }
+        let eff_shell = resolve_local_shell(cli_shell, no_shell, &self.shell);
         let spec = if shell_command && argv.len() == 1 {
-            let run_shell = if eff_shell.is_empty() {
-                self.shell.clone()
-            } else {
-                eff_shell
-            };
+            let run_shell = eff_shell.unwrap_or_else(|| self.shell.clone());
             let flag = shell_flags(&run_shell, allocate_pty).to_string();
             SessionExecSpec::ShellArgv {
                 shell: run_shell,
                 flag,
                 command: argv[0].clone(),
             }
-        } else if eff_shell.is_empty() {
-            SessionExecSpec::DirectArgv(argv.to_vec())
-        } else {
-            let inner = if allocate_pty {
-                build_interactive_shell_command(argv)
-            } else {
-                build_remote_command(argv)
+        } else if let Some(run_shell) = eff_shell {
+            let dialect = ShellDialect::from_shell_name(&run_shell);
+            let inner = match dialect {
+                ShellDialect::Posix => {
+                    if allocate_pty {
+                        build_interactive_shell_command(argv)
+                    } else {
+                        build_remote_command(argv)
+                    }
+                }
+                ShellDialect::Cmd => build_remote_command_for_dialect(argv, ShellDialect::Cmd),
+                ShellDialect::PowerShell => {
+                    let invoke = build_remote_command_for_dialect(argv, ShellDialect::PowerShell);
+                    if allocate_pty {
+                        invoke
+                    } else {
+                        format!(
+                            "$global:LASTEXITCODE = 0; {invoke}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} elseif (-not $?) {{ exit 1 }}"
+                        )
+                    }
+                }
             };
-            let flag = shell_flags(&eff_shell, allocate_pty).to_string();
+            let flag = shell_flags(&run_shell, allocate_pty).to_string();
             SessionExecSpec::ShellArgv {
-                shell: eff_shell,
+                shell: run_shell,
                 flag,
                 command: inner,
             }
+        } else {
+            SessionExecSpec::DirectArgv(argv.to_vec())
         };
         Ok((self.new_session(), spec))
     }
@@ -183,5 +203,134 @@ impl Gateway for LocalhostGateway {
                 auth: DirectAuth::None,
             },
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::gateway::ErrorKind;
+
+    #[tokio::test]
+    async fn localhost_preserves_full_shell_paths_and_rejects_unsafe_cli_shell() {
+        let gw = LocalhostGateway::new(
+            Some("/opt/homebrew/bin/zsh".to_string()),
+            Some("tester".to_string()),
+            None,
+            None,
+        );
+
+        let (_sess, spec) = gw
+            .open_exec_session(
+                "_self",
+                &["echo".to_string(), "hello world".to_string()],
+                "",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spec,
+            SessionExecSpec::ShellArgv {
+                shell: "/opt/homebrew/bin/zsh".to_string(),
+                flag: "-c".to_string(),
+                command: "'echo' 'hello world'".to_string(),
+            }
+        );
+
+        // Unsafe explicit --shell must return an execution error instead of
+        // silently falling through to DirectArgv.
+        let err = match gw
+            .open_exec_session(
+                "_self",
+                &["echo".to_string(), "hi".to_string()],
+                "sh;touch /tmp/pwned",
+                false,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(_) => panic!("unsafe --shell should be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ErrorKind::Execution);
+
+        // --no-shell uses DirectArgv.
+        let (_sess, direct) = gw
+            .open_exec_session(
+                "_self",
+                &["echo".to_string(), "hi".to_string()],
+                "",
+                true,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            direct,
+            SessionExecSpec::DirectArgv(vec!["echo".to_string(), "hi".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn localhost_dispatches_windows_cmd_and_powershell_dialects() {
+        let cmd_gw = LocalhostGateway::new(
+            Some(r"C:\Windows\System32\cmd.exe".to_string()),
+            Some("grayd".to_string()),
+            None,
+            None,
+        );
+        let (_sess, cmd_spec) = cmd_gw
+            .open_exec_session(
+                "_self",
+                &[
+                    "echo".to_string(),
+                    "hello world".to_string(),
+                    "a&b".to_string(),
+                ],
+                "",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cmd_spec,
+            SessionExecSpec::ShellArgv {
+                shell: r"C:\Windows\System32\cmd.exe".to_string(),
+                flag: "/c".to_string(),
+                command: "echo \"hello world\" \"a&b\"".to_string(),
+            }
+        );
+
+        let (_sess, ps_spec) = cmd_gw
+            .open_exec_session(
+                "_self",
+                &["git".to_string(), "status".to_string()],
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        match ps_spec {
+            SessionExecSpec::ShellArgv {
+                shell,
+                flag,
+                command,
+            } => {
+                assert_eq!(shell, r"C:\Program Files\PowerShell\7\pwsh.exe");
+                assert_eq!(flag, "-Command");
+                assert!(command.contains("& 'git' 'status'"));
+                assert!(command.contains("LASTEXITCODE"));
+            }
+            other => panic!("expected ShellArgv, got {other:?}"),
+        }
     }
 }

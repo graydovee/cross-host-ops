@@ -54,10 +54,6 @@ impl B64Decoder {
         }
     }
 
-    pub(crate) fn decoded(&self) -> u64 {
-        self.decoded
-    }
-
     /// Validate the final state after the stream ended. Ok only when exactly
     /// `expected` bytes were decoded.
     pub(crate) fn finish(&self) -> Result<()> {

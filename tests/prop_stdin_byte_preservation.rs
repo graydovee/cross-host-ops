@@ -16,11 +16,11 @@ use xho::protocol::rpc;
 // Property 2: StdinData byte fidelity (Round-Trip) — arbitrary byte sequences
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 1.2**
-///
-/// For any arbitrary byte sequence, wrapping it in a StdinData message and
-/// round-tripping through prost serialization/deserialization preserves the
-/// exact bytes in content and order.
+// Validates: Requirements 1.2
+//
+// For any arbitrary byte sequence, wrapping it in a StdinData message and
+// round-tripping through prost serialization/deserialization preserves the
+// exact bytes in content and order.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, .. ProptestConfig::default() })]
 
@@ -191,9 +191,9 @@ fn stdin_data_empty_bytes() {
 // Property 2: StdinData byte fidelity (Round-Trip) — single byte values
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 1.2**
-///
-/// Each individual byte value (0x00..=0xFF) is preserved when sent alone.
+// Validates: Requirements 1.2
+//
+// Each individual byte value (0x00..=0xFF) is preserved when sent alone.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, .. ProptestConfig::default() })]
 
@@ -222,10 +222,10 @@ proptest! {
 // Property 2: StdinData byte fidelity (Round-Trip) — ordering preserved across chunks
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 1.2**
-///
-/// When multiple StdinData messages are sent in sequence, each message
-/// independently preserves its bytes, ensuring overall ordering is maintained.
+// Validates: Requirements 1.2
+//
+// When multiple StdinData messages are sent in sequence, each message
+// independently preserves its bytes, ensuring overall ordering is maintained.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 50, .. ProptestConfig::default() })]
 

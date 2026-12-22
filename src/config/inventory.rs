@@ -22,6 +22,17 @@ pub struct ServerDefaults {
     pub shell: String,
 }
 
+/// Target operating system hint for a server entry.
+///
+/// Controls default shell dialect when `shell` is unset (e.g. `cmd.exe` on
+/// Windows OpenSSH vs POSIX `sh` on Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetOs {
+    Posix,
+    Windows,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerHostConfig {
@@ -31,6 +42,35 @@ pub struct ServerHostConfig {
     pub identity_file: Option<String>,
     pub password: Option<Secret>,
     pub shell: Option<String>,
+    #[serde(default)]
+    pub os: Option<TargetOs>,
+}
+
+impl ServerHostConfig {
+    /// Effective target OS hint: an explicit `os` wins; otherwise infer
+    /// `TargetOs::Windows` when the per-server `shell` names a Windows shell
+    /// (`cmd`, `powershell`, `pwsh`).
+    pub fn effective_os(&self) -> Option<TargetOs> {
+        if let Some(os) = self.os {
+            return Some(os);
+        }
+        self.shell.as_deref().and_then(infer_os_from_shell)
+    }
+}
+
+fn infer_os_from_shell(shell: &str) -> Option<TargetOs> {
+    let basename = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    match basename.as_str() {
+        "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+            Some(TargetOs::Windows)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,13 +160,17 @@ pub fn parse_ssh_config(path: &Path) -> Result<Vec<SshHostEntry>> {
             continue;
         }
         match key.to_ascii_lowercase().as_str() {
-            "hostname" => current.host_name = Some(value.to_string()),
-            "port" => current.port = value.parse::<u16>().ok(),
-            "user" => current.user = Some(value.to_string()),
-            "identityfile" => current.identity_file = Some(expand_tilde(value)?),
+            "hostname" => current.host_name = Some(unquote_ssh_config_value(value).to_string()),
+            "port" => current.port = unquote_ssh_config_value(value).parse::<u16>().ok(),
+            "user" => current.user = Some(unquote_ssh_config_value(value).to_string()),
+            "identityfile" => {
+                let unquoted = unquote_ssh_config_value(value);
+                current.identity_file = Some(expand_tilde(unquoted)?);
+            }
             "proxycommand" => current.proxy_command = Some(value.to_string()),
             "pubkeyacceptedalgorithms" => {
-                current.pubkey_accepted_algorithms = Some(value.to_string())
+                current.pubkey_accepted_algorithms =
+                    Some(unquote_ssh_config_value(value).to_string())
             }
             _ => {}
         }
@@ -266,29 +310,141 @@ pub fn resolve_ssh_host(entries: &[SshHostEntry], host: &str) -> Option<SshHostE
     matched.then_some(resolved)
 }
 
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_match_inner(
-        &pattern.chars().collect::<Vec<_>>(),
-        &text.chars().collect::<Vec<_>>(),
-        0,
-        0,
-    )
+/// Strip matching surrounding double or single quotes from an SSH config value
+/// (e.g. `IdentityFile "C:\Program Files\keys\id_ed25519"`).
+fn unquote_ssh_config_value(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
 }
 
-fn glob_match_inner(pattern: &[char], text: &[char], pi: usize, ti: usize) -> bool {
-    if pi == pattern.len() {
-        return ti == text.len();
-    }
-    match pattern[pi] {
-        '*' => {
-            for next_ti in ti..=text.len() {
-                if glob_match_inner(pattern, text, pi + 1, next_ti) {
-                    return true;
-                }
-            }
-            false
+/// Linear two-pointer wildcard matcher supporting `*` and `?` in O(n * m)
+/// worst-case time without recursion (immune to ReDoS backtracking).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
         }
-        '?' => ti < text.len() && glob_match_inner(pattern, text, pi + 1, ti + 1),
-        ch => ti < text.len() && ch == text[ti] && glob_match_inner(pattern, text, pi + 1, ti + 1),
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_os_deserializes_and_infers_from_windows_shell() {
+        let win: ServerHostConfig = toml::from_str(
+            r#"
+            host = "192.168.5.127"
+            user = "grayd"
+            os = "windows"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(win.os, Some(TargetOs::Windows));
+        assert_eq!(win.effective_os(), Some(TargetOs::Windows));
+
+        let inferred: ServerHostConfig = toml::from_str(
+            r#"
+            host = "192.168.5.127"
+            user = "grayd"
+            shell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(inferred.os, None);
+        assert_eq!(inferred.effective_os(), Some(TargetOs::Windows));
+
+        let explicit_posix: ServerHostConfig = toml::from_str(
+            r#"
+            host = "10.0.0.1"
+            user = "root"
+            os = "posix"
+            shell = "pwsh"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(explicit_posix.effective_os(), Some(TargetOs::Posix));
+
+        let default_host: ServerHostConfig = toml::from_str(
+            r#"
+            host = "10.0.0.2"
+            user = "root"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(default_host.effective_os(), None);
+    }
+
+    #[test]
+    fn parse_ssh_config_handles_quoted_windows_identity_and_backslash_tilde() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config");
+        fs::write(
+            &cfg_path,
+            "Host win-box\n  HostName \"192.168.5.127\"\n  User grayd\n  IdentityFile \"C:\\Program Files\\keys\\id_ed25519\"\n\nHost win-tilde\n  HostName 192.168.5.128\n  User grayd\n  IdentityFile ~\\.ssh\\id_ed25519\n",
+        )
+        .unwrap();
+
+        let entries = parse_ssh_config(&cfg_path).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].host_name.as_deref(), Some("192.168.5.127"));
+        assert_eq!(
+            entries[0].identity_file.as_deref(),
+            Some(r"C:\Program Files\keys\id_ed25519")
+        );
+        let tilde_id = entries[1].identity_file.as_deref().unwrap();
+        assert!(
+            !tilde_id.starts_with('~'),
+            "tilde was not expanded: {tilde_id}"
+        );
+        assert!(
+            tilde_id.ends_with("id_ed25519"),
+            "unexpected path: {tilde_id}"
+        );
+    }
+
+    #[test]
+    fn glob_match_is_accurate_and_linear_on_pathological_patterns() {
+        assert!(glob_match("*.example.com", "a.example.com"));
+        assert!(glob_match("web-??", "web-01"));
+        assert!(!glob_match("web-??", "web-001"));
+        assert!(glob_match("***", "anything"));
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+
+        // Exponential for naive recursive backtracking; completes instantly here.
+        let evil_pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let evil_text = "a".repeat(200);
+        assert!(!glob_match(evil_pat, &evil_text));
     }
 }

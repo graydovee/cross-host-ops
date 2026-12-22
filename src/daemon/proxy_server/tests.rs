@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use russh::client;
-use russh::keys::PrivateKeyWithHashAlg;
+use russh::keys::{PrivateKeyWithHashAlg, ssh_key};
 use russh::server::Server as _;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
 use super::*;
@@ -26,6 +26,8 @@ enum Mode {
     ListHang,
     StartHang,
     EndStream,
+    TrailingAfterExit,
+    ExitWithSignal,
 }
 
 struct Backend {
@@ -138,7 +140,7 @@ impl TargetSession for MockSession {
         let backend = self.0;
         let guard = ActiveGuard::new(&backend.sessions_active);
         let (tx, mut rx) = mpsc::channel(64);
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::channel(128);
         tokio::spawn(async move {
             let _guard = guard;
             let mut ev_tx = Some(ev_tx);
@@ -182,7 +184,7 @@ impl TargetSession for MockSession {
                     SessionCommand::Data { bytes } => {
                         backend.received.lock().unwrap().extend_from_slice(&bytes);
                         if let Some(tx) = &ev_tx {
-                            let _ = tx.send(SessionEvent::Stdout(bytes));
+                            let _ = tx.send(SessionEvent::Stdout(bytes)).await;
                         }
                         None
                     }
@@ -196,7 +198,7 @@ impl TargetSession for MockSession {
                     }
                     SessionCommand::Eof => {
                         if let Some(tx) = ev_tx.take() {
-                            let _ = tx.send(SessionEvent::ExitStatus(7));
+                            let _ = tx.send(SessionEvent::ExitStatus(7)).await;
                         }
                         None
                     }
@@ -216,6 +218,23 @@ impl TargetSession for MockSession {
                             let _ = reply.send(Ok(()));
                             ev_tx.take();
                         }
+                        Mode::TrailingAfterExit => {
+                            let _ = reply.send(Ok(()));
+                            if let Some(tx) = ev_tx.take() {
+                                let _ = tx.send(SessionEvent::ExitStatus(42)).await;
+                                let _ = tx
+                                    .send(SessionEvent::Stdout(b"trailing-conpty".to_vec()))
+                                    .await;
+                                let _ = tx.send(SessionEvent::Eof).await;
+                            }
+                        }
+                        Mode::ExitWithSignal => {
+                            let _ = reply.send(Ok(()));
+                            if let Some(tx) = ev_tx.take() {
+                                let _ = tx.send(SessionEvent::ExitSignal("TERM".to_string())).await;
+                                let _ = tx.send(SessionEvent::Eof).await;
+                            }
+                        }
                         _ => {
                             let _ = reply.send(Ok(()));
                         }
@@ -231,7 +250,10 @@ struct TestClient;
 
 impl client::Handler for TestClient {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, _: &ssh_key::PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        _: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
         Ok(true)
     }
 }
@@ -255,21 +277,22 @@ impl Harness {
             std::fs::write(&authorized_keys, key.public_key().to_openssh().unwrap()).unwrap();
             let mut config = AppConfig::default();
             config.ssh.connect_timeout = setup_timeout;
+            config.server.proxy.authorized_keys_path = authorized_keys.display().to_string();
             config.ssh.server_config_path =
                 dir.path().join("missing-server.toml").display().to_string();
             config.ssh.ssh_config_path =
                 dir.path().join("missing-ssh-config").display().to_string();
             config.ssh.fallback.clear();
-            let (shutdown_tx, _) = mpsc::channel(1);
+            let config_path = dir.path().join("config.toml");
             let state = DaemonState {
-                config_path: dir.path().join("config.toml"),
+                config_path: config_path.clone(),
                 config: Arc::new(tokio::sync::RwLock::new(config)),
                 gateways: std::sync::Arc::new(tokio::sync::RwLock::new(vec![(
                     "backend".to_string(),
                     Arc::new(MockGateway(backend)),
                 )])),
                 oversight: Oversight::disabled(),
-                shutdown_tx,
+                shutdown_token: tokio_util::sync::CancellationToken::new(),
                 origin: DaemonOrigin::External,
                 cli_start_options: CliStartOptions::default(),
                 token_store: super::super::token_store::TokenStore::new(),
@@ -277,6 +300,8 @@ impl Harness {
                 reverse_proxy_registry: Arc::new(
                     super::super::reverse_proxy::ReverseProxyRegistry::new(),
                 ),
+                runtime_status: super::super::supervisor::RuntimeStatus::new(config_path),
+                local_tcp_token: None,
             };
             let mut proxy = ProxySshServer {
                 state,
@@ -359,6 +384,7 @@ struct Output {
     stdout: Vec<u8>,
     stderr: String,
     status: Option<u32>,
+    exit_signal: Option<Sig>,
     eof: bool,
     closed: bool,
 }
@@ -373,6 +399,9 @@ async fn collect(channel: &mut Channel<client::Msg>) -> Output {
                     output.stderr.push_str(&String::from_utf8_lossy(&data));
                 }
                 ChannelMsg::ExitStatus { exit_status } => output.status = Some(exit_status),
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    output.exit_signal = Some(signal_name);
+                }
                 ChannelMsg::Eof => output.eof = true,
                 ChannelMsg::Close => {
                     output.closed = true;
@@ -596,4 +625,39 @@ async fn backend_stream_end_closes_client_and_drops_writer() {
     assert!(output.eof);
     assert_eq!(output.status, None);
     assert_inactive(&backend.sessions_active).await;
+}
+
+#[tokio::test]
+async fn trailing_stdout_after_exit_status_is_drained_before_eof() {
+    let backend = Backend::new(Mode::TrailingAfterExit, false);
+    let harness = Harness::new(backend.clone(), "backend", Duration::from_secs(1)).await;
+    let mut channel = harness.start(false, SessionStart::Exec("cmd".into())).await;
+    let output = collect(&mut channel).await;
+    assert_eq!(output.stdout, b"trailing-conpty");
+    assert_eq!(output.status, Some(42));
+    assert!(output.eof);
+    assert_inactive(&backend.sessions_active).await;
+}
+
+#[tokio::test]
+async fn exit_signal_is_forwarded_as_ssh_exit_signal() {
+    let backend = Backend::new(Mode::ExitWithSignal, false);
+    let harness = Harness::new(backend.clone(), "backend", Duration::from_secs(1)).await;
+    let mut channel = harness.start(false, SessionStart::Exec("cmd".into())).await;
+    let output = collect(&mut channel).await;
+    assert!(
+        matches!(output.exit_signal, Some(Sig::TERM)),
+        "expected Sig::TERM, got {:?}",
+        output.exit_signal
+    );
+    assert!(output.eof);
+    assert_inactive(&backend.sessions_active).await;
+}
+
+#[test]
+fn sig_to_name_handles_custom_signals_cleanly() {
+    assert_eq!(sig_to_name(&Sig::INT), "INT");
+    assert_eq!(sig_to_name(&Sig::Custom("USR2".to_string())), "USR2");
+    assert_eq!(sig_to_name(&sig_from_name("SIGUSR2")), "USR2");
+    assert!(matches!(sig_from_name("TERM"), Sig::TERM));
 }

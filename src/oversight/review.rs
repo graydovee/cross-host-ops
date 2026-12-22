@@ -3,33 +3,42 @@
 //! The [`CommandReviewer`] holds a reusable HTTP client. Its [`review`]
 //! method dispatches on [`OperationKind`](super::OperationKind): `exec` and
 //! `copy` go through the LLM (with allow/blocklist short-circuits), while
-//! `session` and `proxy` are not reviewed.
+//! `session` and `proxy` return [`ReviewOutcome::Skipped`] (matching the
+//! documented oversight policy).
 //!
 //! Shared LLM connection settings (endpoint/model/api_key/timeout/headers) live
 //! at the top of [`ReviewConfig`](crate::config::ReviewConfig); per-operation
 //! settings (enable/prompts/policy/lists) live in `ReviewConfig.exec` and
 //! `ReviewConfig.copy`.
 
-use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::config::{ReviewAction, ReviewConfig, RiskLevel, Secret, SecretResolver};
+use crate::config::{ReviewAction, ReviewConfig, RiskLevel, Secret};
 
 use super::{Operation, OperationKind, ReviewOutcome};
+
+/// Upper bound on LLM HTTP response body size (1 MiB) to prevent memory
+/// exhaustion from misbehaving or malicious endpoints.
+const MAX_REVIEW_RESPONSE_BYTES: usize = 1024 * 1024;
+/// TCP/TLS connection timeout for the reusable review HTTP client.
+const REVIEW_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Holds a reusable HTTP client for LLM calls.
 #[derive(Clone)]
 pub struct CommandReviewer {
-    #[allow(dead_code)]
     client: Option<reqwest::Client>,
 }
 
 impl CommandReviewer {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder().build()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(REVIEW_CONNECT_TIMEOUT)
+            .build()?;
         Ok(Self {
             client: Some(client),
         })
@@ -53,9 +62,10 @@ impl CommandReviewer {
                 self.review_exec(config, app_config, op).await
             }
             OperationKind::Copy => self.review_copy(config, app_config, op).await,
-            OperationKind::Session | OperationKind::Proxy => {
-                self.review_exec(config, app_config, op).await
-            }
+            // Aligned with documented oversight policy (`oversight/mod.rs` &
+            // module docs): session/proxy operations have no separate review
+            // config and are not sent through the exec LLM pipeline.
+            OperationKind::Session | OperationKind::Proxy => ReviewOutcome::Skipped,
         }
     }
 
@@ -69,20 +79,8 @@ impl CommandReviewer {
         if !exec_cfg.enable {
             return ReviewOutcome::Skipped;
         }
-        let synthetic_argv;
-        let (argv, command) = match &op.detail {
-            super::OperationDetail::Exec { argv, command, .. } => (*argv, *command),
-            super::OperationDetail::SessionOp {
-                session_kind,
-                command_or_name,
-            } => {
-                synthetic_argv = vec![
-                    session_kind.as_str().to_string(),
-                    (*command_or_name).to_string(),
-                ];
-                (&synthetic_argv[..], *command_or_name)
-            }
-            _ => return ReviewOutcome::Skipped,
+        let super::OperationDetail::Exec { argv, command, .. } = &op.detail else {
+            return ReviewOutcome::Skipped;
         };
         // Fast local allowlist short-circuits the LLM.
         if let Some(decision) = fast_allow(exec_cfg, argv) {
@@ -167,7 +165,6 @@ impl CommandReviewer {
         if config.endpoint.is_empty() || config.model.is_empty() {
             bail!("review is enabled but endpoint/model is missing");
         }
-        let resolver = app_config.default_secret_resolver();
         let whitelist = render_semantic_whitelist(&exec_cfg.semantic_whitelist);
         let user_prompt = format!(
             "{}\n\nTarget host: {}\nArgv JSON: {}\nShell command: {}\n\nSemantic whitelist intents:\n{}\n\nReturn JSON only.",
@@ -178,7 +175,7 @@ impl CommandReviewer {
             whitelist,
         );
         let result = self
-            .call_llm(config, &resolver, &exec_cfg.prompts.system, &user_prompt)
+            .call_llm(config, app_config, &exec_cfg.prompts.system, &user_prompt)
             .await?;
         Ok(ReviewDecision {
             action: exec_cfg.policy.action_for(result.risk_level),
@@ -201,7 +198,6 @@ impl CommandReviewer {
         if config.endpoint.is_empty() || config.model.is_empty() {
             bail!("review is enabled but endpoint/model is missing");
         }
-        let resolver = app_config.default_secret_resolver();
         let dir_str = match direction {
             crate::types::CopyDirection::Upload => "upload (local → target)",
             crate::types::CopyDirection::Download => "download (target → local)",
@@ -211,7 +207,7 @@ impl CommandReviewer {
             copy_cfg.prompts.template, target, dir_str, remote_path, source_name,
         );
         let result = self
-            .call_llm(config, &resolver, &copy_cfg.prompts.system, &user_prompt)
+            .call_llm(config, app_config, &copy_cfg.prompts.system, &user_prompt)
             .await?;
         Ok(ReviewDecision {
             action: copy_cfg.policy.action_for(result.risk_level),
@@ -225,7 +221,7 @@ impl CommandReviewer {
     async fn call_llm(
         &self,
         config: &ReviewConfig,
-        resolver: &SecretResolver,
+        app_config: &crate::config::AppConfig,
         system: &str,
         user_prompt: &str,
     ) -> Result<ReviewModelResult> {
@@ -233,19 +229,29 @@ impl CommandReviewer {
             .client
             .as_ref()
             .ok_or_else(|| anyhow!("reviewer is disabled (no HTTP client)"))?;
+
+        // Offload vault/file secret resolution to Tokio's blocking pool so
+        // synchronous disk/crypto operations never stall async workers.
+        let (resolved_api_key, resolved_headers) =
+            resolve_review_secrets(config, app_config).await?;
+
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(api_key) = &config.api_key {
-            let api_key = Secret::from_reference(api_key)
-                .resolve(resolver)
-                .context("failed to resolve review api key")?;
+        if let Some(api_key) = resolved_api_key {
+            let bearer = Zeroizing::new(format!("Bearer {}", *api_key));
             headers.insert(
                 AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", *api_key))
-                    .context("invalid review api key header")?,
+                HeaderValue::from_str(&bearer).context("invalid review api key header")?,
             );
         }
-        apply_extra_headers(&mut headers, resolver, &config.headers)?;
+        for (key, value) in resolved_headers {
+            headers.insert(
+                HeaderName::from_bytes(key.as_bytes())
+                    .with_context(|| format!("invalid review header {key}"))?,
+                HeaderValue::from_str(&value)
+                    .with_context(|| format!("invalid review header value for {key}"))?,
+            );
+        }
 
         let request = ChatCompletionsRequest {
             model: config.model.clone(),
@@ -261,20 +267,28 @@ impl CommandReviewer {
             ],
             temperature: 0.0,
         };
-        let response = client
+        let timeout = if config.timeout.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            config.timeout
+        };
+        let mut response = client
             .post(&config.endpoint)
             .headers(headers)
-            .timeout(config.timeout)
+            .timeout(timeout)
             .json(&request)
             .send()
             .await
             .context("review request failed")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+
+        let status = response.status();
+        let body_bytes = read_bounded_body(&mut response, MAX_REVIEW_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&body_bytes);
             bail!("review request failed with status {}: {}", status, body);
         }
-        let payload: ChatCompletionsResponse = response.json().await?;
+        let payload: ChatCompletionsResponse =
+            serde_json::from_slice(&body_bytes).context("failed to parse review HTTP JSON")?;
         let content = payload
             .choices
             .into_iter()
@@ -287,6 +301,50 @@ impl CommandReviewer {
             serde_json::from_str(&normalized).context("failed to parse review result JSON")?;
         Ok(result)
     }
+}
+
+async fn resolve_review_secrets(
+    config: &ReviewConfig,
+    app_config: &crate::config::AppConfig,
+) -> Result<(Option<Zeroizing<String>>, Vec<(String, Zeroizing<String>)>)> {
+    let review_cfg = config.clone();
+    let app_cfg = app_config.clone();
+    tokio::task::spawn_blocking(move || {
+        let resolver = app_cfg.default_secret_resolver();
+        let api_key = review_cfg
+            .resolved_api_key(&resolver)
+            .context("failed to resolve review api key")?;
+        let mut extra = Vec::with_capacity(review_cfg.headers.len());
+        for (key, raw_val) in &review_cfg.headers {
+            let resolved = Secret::from_reference(raw_val)
+                .resolve(&resolver)
+                .with_context(|| format!("failed to resolve review header value for {key}"))?;
+            extra.push((key.clone(), resolved));
+        }
+        Ok((api_key, extra))
+    })
+    .await
+    .context("review secret resolution task failed")?
+}
+
+async fn read_bounded_body(response: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len as usize > max_bytes
+    {
+        bail!("review response body exceeds limit of {max_bytes} bytes");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed to read review response chunk")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("review response body exceeds limit of {max_bytes} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// The result of a review: classification + resolved action + explanation.
@@ -328,20 +386,49 @@ fn is_complex_script(argv: &[String]) -> bool {
     if argv.is_empty() {
         return false;
     }
-    let first = argv[0].as_str();
+    let first_base = argv[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(argv[0].as_str())
+        .to_ascii_lowercase();
+    let first_stem = first_base.strip_suffix(".exe").unwrap_or(&first_base);
     if matches!(
-        first,
-        "bash" | "sh" | "zsh" | "python" | "python3" | "perl" | "ruby"
+        first_stem,
+        "bash"
+            | "sh"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "csh"
+            | "tcsh"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "awk"
+            | "env"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
     ) {
         return true;
     }
     argv.iter().any(|arg| {
         arg.contains("&&")
             || arg.contains("||")
-            || arg.contains(";")
+            || arg.contains(';')
             || arg.contains("$(")
             || arg.contains('`')
             || arg.contains('\n')
+            || arg.contains('\r')
+            || arg.contains('|')
+            || arg.contains('>')
+            || arg.contains('<')
+            || arg.contains('&')
+            || arg.contains('(')
     })
 }
 
@@ -379,14 +466,14 @@ fn path_matches(pattern: &str, path: &str) -> bool {
         return true;
     }
     // Prefix match: `/etc/ssh` matches `/etc/ssh/sshd_config`.
-    if let Some(rest) = path.strip_prefix(pattern) {
-        if rest.is_empty() || rest.starts_with('/') {
-            return true;
-        }
+    if let Some(rest) = path.strip_prefix(pattern)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return true;
     }
     // Segment match: `.ssh` matches `/home/u/.ssh` and `~/.ssh/id_rsa`.
     let segments: Vec<&str> = path.split('/').collect();
-    if segments.iter().any(|seg| *seg == pattern) {
+    if segments.contains(&pattern) {
         return true;
     }
     // Glob-as-segment: `*.pem` matches `id_rsa.pem` inside any dir.
@@ -395,49 +482,36 @@ fn path_matches(pattern: &str, path: &str) -> bool {
         .any(|seg| pattern.contains('*') && glob_match(pattern, seg))
 }
 
+/// Linear-space, O(n*m) worst-case two-pointer `*` glob matcher (immune to
+/// exponential backtracking ReDoS).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_match_inner(
-        &pattern.chars().collect::<Vec<_>>(),
-        &text.chars().collect::<Vec<_>>(),
-        0,
-        0,
-    )
-}
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
 
-fn glob_match_inner(pattern: &[char], text: &[char], pi: usize, ti: usize) -> bool {
-    if pi == pattern.len() {
-        return ti == text.len();
-    }
-    match pattern[pi] {
-        '*' => {
-            for next_ti in ti..=text.len() {
-                if glob_match_inner(pattern, text, pi + 1, next_ti) {
-                    return true;
-                }
-            }
-            false
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
         }
-        ch => ti < text.len() && ch == text[ti] && glob_match_inner(pattern, text, pi + 1, ti + 1),
     }
-}
 
-fn apply_extra_headers(
-    headers: &mut HeaderMap,
-    resolver: &SecretResolver,
-    extras: &HashMap<String, String>,
-) -> Result<()> {
-    for (key, value) in extras {
-        let value = Secret::from_reference(value)
-            .resolve(resolver)
-            .with_context(|| format!("failed to resolve review header value for {}", key))?;
-        headers.insert(
-            HeaderName::from_bytes(key.as_bytes())
-                .with_context(|| format!("invalid review header {}", key))?,
-            HeaderValue::from_str(&value)
-                .with_context(|| format!("invalid review header value for {}", key))?,
-        );
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
-    Ok(())
+    pi == p.len()
 }
 
 fn render_semantic_whitelist(entries: &[crate::config::SemanticWhitelistEntry]) -> String {
@@ -534,19 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn fast_allowlist_skips_complex_scripts() {
+    fn fast_allowlist_skips_complex_scripts_and_full_paths() {
         let mut cfg = crate::config::ReviewExecConfig::default();
         cfg.fast_allowlist.enable = true;
-        cfg.fast_allowlist.commands = vec!["rm".to_string()];
-        // complex (contains ;)
-        let argv = vec!["rm".to_string(), "x;rm".to_string()];
-        assert!(fast_allow(&cfg, &argv).is_none());
+        cfg.fast_allowlist.commands = vec!["*".to_string()];
+        assert!(fast_allow(&cfg, &["rm".into(), "x;rm".into()]).is_none());
+        assert!(fast_allow(&cfg, &["cat".into(), "a | nc host 1234".into()]).is_none());
+        assert!(fast_allow(&cfg, &["ls".into(), "> /etc/cron".into()]).is_none());
+        assert!(fast_allow(&cfg, &["/bin/bash".into(), "-c".into(), "id".into()]).is_none());
+        assert!(fast_allow(&cfg, &["/usr/bin/python3".into(), "-c".into(), "1".into()]).is_none());
+        assert!(fast_allow(&cfg, &["C:\\Windows\\System32\\cmd.exe".into()]).is_none());
     }
 
     #[test]
     fn copy_blocklist_matches_ssh_dir() {
         let patterns = crate::config::default_copy_blocklist();
-        // bare `.ssh` matches a deep path containing that segment
         assert!(matches_any(&patterns, "/home/alice/.ssh/id_rsa", "id_rsa"));
         assert!(matches_any(&patterns, "~/.ssh/config", "config"));
         assert!(matches_any(
@@ -575,9 +651,44 @@ mod tests {
     }
 
     #[test]
-    fn glob_match_basic() {
+    fn glob_match_basic_and_redos_resistant() {
         assert!(glob_match("*.pem", "key.pem"));
         assert!(!glob_match("*.pem", "key.txt"));
         assert!(glob_match("/etc/*", "/etc/hosts"));
+        // Pathological multi-star pattern that previously caused exponential
+        // backtracking must complete instantaneously.
+        let pattern = "*a*a*a*a*a*a*a*a*b";
+        let text = "a".repeat(200);
+        assert!(!glob_match(pattern, &text));
+    }
+
+    #[tokio::test]
+    async fn session_and_proxy_operations_return_skipped() {
+        let reviewer = CommandReviewer::new_disabled();
+        let mut app_cfg = crate::config::AppConfig::default();
+        app_cfg.review.exec.enable = true;
+        let route = crate::daemon::gateway::Route {
+            gateway_name: "local".to_string(),
+            end_target: "srv".to_string(),
+        };
+        let caller = crate::oversight::Caller::local();
+        for kind in [OperationKind::Session, OperationKind::Proxy] {
+            let op = Operation {
+                kind,
+                route: &route,
+                gateway_kind: None,
+                caller: &caller,
+                detail: crate::oversight::OperationDetail::SessionOp {
+                    session_kind: crate::oversight::SessionKind::Subsystem,
+                    command_or_name: "sftp",
+                },
+                execution_id: None,
+                timeout_ms: None,
+            };
+            assert!(matches!(
+                reviewer.review(&app_cfg.review, &app_cfg, &op).await,
+                ReviewOutcome::Skipped
+            ));
+        }
     }
 }

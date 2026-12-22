@@ -128,10 +128,12 @@ pub struct RemoteAddress {
 }
 
 impl RemoteAddress {
-    /// Parse `[user@]host[:port]`.
+    /// Parse `[user@]host[:port]`, including bracketed IPv6 literals
+    /// (`[::1]:22`, `user@[2001:db8::1]:2222`, `[::1]`) and bare IPv6 literals
+    /// (`2001:db8::1`).
     ///
     /// - Empty input is rejected.
-    /// - Empty host (e.g. `user@` or `user@:22`) is rejected.
+    /// - Empty host (e.g. `user@`, `user@:22`, `[]`) is rejected.
     /// - If `user` is missing, fills `defaults.user`.
     /// - If `port` is missing, fills `defaults.port`.
     pub fn parse(input: &str, defaults: &AddressDefaults) -> Result<Self> {
@@ -140,17 +142,33 @@ impl RemoteAddress {
             bail!("address input is empty: {:?}", input);
         }
 
-        let (user, host_port) = if let Some(at_pos) = trimmed.find('@') {
-            let user_part = &trimmed[..at_pos];
-            let rest = &trimmed[at_pos + 1..];
+        let (user, host_port) = if let Some((user_part, rest)) = trimmed.rsplit_once('@') {
             (user_part.to_string(), rest)
         } else {
             (String::new(), trimmed)
         };
 
-        let (host, port) = if let Some(colon_pos) = host_port.rfind(':') {
-            let host_part = &host_port[..colon_pos];
-            let port_str = &host_port[colon_pos + 1..];
+        let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let close_idx = after_open
+                .find(']')
+                .ok_or_else(|| anyhow::anyhow!("unclosed '[' in address {:?}", input))?;
+            let host_part = &after_open[..close_idx];
+            let rest = &after_open[close_idx + 1..];
+            let port = if rest.is_empty() {
+                None
+            } else if let Some(port_str) = rest.strip_prefix(':') {
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid port in address {:?}", input))?;
+                Some(port)
+            } else {
+                bail!("unexpected suffix after ']' in address {:?}", input);
+            };
+            (host_part.to_string(), port)
+        } else if host_port.matches(':').count() > 1 {
+            // Unbracketed IPv6 literal (e.g. `::1` or `2001:db8::1`), no port.
+            (host_port.to_string(), None)
+        } else if let Some((host_part, port_str)) = host_port.rsplit_once(':') {
             let port: u16 = port_str
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid port in address {:?}", input))?;
@@ -178,11 +196,15 @@ impl RemoteAddress {
         })
     }
 
-    /// Produces the canonical `user@host:port` form.
+    /// Produces the canonical `user@host:port` (or `user@[ipv6]:port`) form.
     ///
     /// Round-trips with `parse` when `user` is non-empty.
     pub fn format(&self) -> String {
-        format!("{}@{}:{}", self.user, self.host, self.port)
+        if self.host.contains(':') {
+            format!("{}@[{}]:{}", self.user, self.host, self.port)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
     }
 }
 
@@ -335,5 +357,42 @@ mod tests {
             }),
             FlagIntent::Disable
         );
+    }
+
+    #[test]
+    fn remote_address_parses_and_formats_ipv6_literals() {
+        let defaults = AddressDefaults {
+            user: "xho".to_string(),
+            port: 12222,
+        };
+
+        let loopback = RemoteAddress::parse("[::1]:22", &defaults).unwrap();
+        assert_eq!(loopback.user, "xho");
+        assert_eq!(loopback.host, "::1");
+        assert_eq!(loopback.port, 22);
+        assert_eq!(loopback.format(), "xho@[::1]:22");
+        assert_eq!(
+            RemoteAddress::parse(&loopback.format(), &defaults).unwrap(),
+            loopback
+        );
+
+        let full = RemoteAddress::parse("alice@[2001:db8::1]:2222", &defaults).unwrap();
+        assert_eq!(full.user, "alice");
+        assert_eq!(full.host, "2001:db8::1");
+        assert_eq!(full.port, 2222);
+        assert_eq!(full.format(), "alice@[2001:db8::1]:2222");
+
+        let bracketed_no_port = RemoteAddress::parse("[::1]", &defaults).unwrap();
+        assert_eq!(bracketed_no_port.host, "::1");
+        assert_eq!(bracketed_no_port.port, 12222);
+
+        let bare_v6 = RemoteAddress::parse("2001:db8::1", &defaults).unwrap();
+        assert_eq!(bare_v6.host, "2001:db8::1");
+        assert_eq!(bare_v6.port, 12222);
+
+        assert!(RemoteAddress::parse("[::1", &defaults).is_err());
+        assert!(RemoteAddress::parse("[]", &defaults).is_err());
+        assert!(RemoteAddress::parse("[::1]:abc", &defaults).is_err());
+        assert!(RemoteAddress::parse("[::1]extra", &defaults).is_err());
     }
 }

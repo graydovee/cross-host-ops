@@ -1,5 +1,3 @@
-use std::env;
-
 use anyhow::Result;
 
 use crate::protocol::rpc;
@@ -8,22 +6,31 @@ use super::client::{ClientAccess, connect_data_client};
 
 /// Emit a JSON object describing the binary's version, capabilities, and exit codes.
 ///
-/// Called when `xho --version --output json` is invoked.
+/// Called when `xho --version --output json` or `xho --version --output=json` is invoked.
 pub fn print_version_json() {
+    let version = option_env!("XHO_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let version_info = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": version,
         "capabilities": [
             "exec",
             "cp",
             "status",
             "ls",
             "host.add",
+            "host.login",
             "host.remove",
             "host.list",
             "host.trust",
             "daemon.start",
             "daemon.stop",
-            "daemon.restart"
+            "daemon.restart",
+            "token.gen",
+            "token.list",
+            "token.invalidate",
+            "secret.encrypt",
+            "secret.set",
+            "secret.list",
+            "secret.rekey"
         ],
         "exit_codes": {
             "0": "success",
@@ -34,7 +41,7 @@ pub fn print_version_json() {
             "127": "target not found / unsupported capability"
         }
     });
-    println!("{}", serde_json::to_string_pretty(&version_info).unwrap());
+    println!("{}", serde_json::to_string(&version_info).unwrap());
 }
 
 pub(crate) async fn status() -> Result<i32> {
@@ -42,12 +49,24 @@ pub(crate) async fn status() -> Result<i32> {
     let response = client.status(rpc::StatusRequest {}).await?.into_inner();
 
     // ── Daemon header ──
-    println!(
+    print!(
         "daemon    origin={}    controllable={}    active={}",
         response.daemon_origin, response.cli_controllable, response.active_executions
     );
-    if !response.cli_start_config_path.is_empty() {
+    if response.pid != 0 {
+        print!("    pid={}", response.pid);
+    }
+    if !response.version.is_empty() {
+        print!("    version={}", response.version);
+    }
+    println!();
+    if !response.config_path.is_empty() {
+        println!("  config: {}", response.config_path);
+    } else if !response.cli_start_config_path.is_empty() {
         println!("  config: {}", response.cli_start_config_path);
+    }
+    if !response.started_at.is_empty() {
+        println!("  started: {}", response.started_at);
     }
     if !response.cli_start_log_level.is_empty() {
         println!("  log-level: {}", response.cli_start_log_level);
@@ -141,11 +160,24 @@ pub(crate) async fn status_json() -> Result<i32> {
     let response = client.status(rpc::StatusRequest {}).await?.into_inner();
     let value = serde_json::json!({
         "daemon_running": response.daemon_running,
+        "pid": response.pid,
+        "version": response.version,
+        "started_at": response.started_at,
+        "config_path": response.config_path,
         "origin": response.daemon_origin,
         "cli_controllable": response.cli_controllable,
         "active_executions": response.active_executions,
         "remote": { "listening": response.remote_listening, "address": response.remote_addr },
         "proxy": { "listening": response.proxy_listening, "address": response.proxy_addr },
+        "reverse_proxy": {
+            "server_enabled": response.reverse_proxy_server_enabled,
+            "nodes": response.reverse_proxy_nodes.iter().map(|n| serde_json::json!({
+                "name": n.name, "peer_addr": n.peer_addr, "fingerprint": n.fingerprint, "connected_at": n.connected_at
+            })).collect::<Vec<_>>(),
+            "client_enabled": response.reverse_proxy_client_enabled,
+            "client_target": response.reverse_proxy_client_target,
+            "client_status": response.reverse_proxy_client_status,
+        },
         "gateways": response.gateways.iter().map(|g| serde_json::json!({
             "name": g.name, "kind": g.kind, "address": g.address
         })).collect::<Vec<_>>(),
@@ -202,7 +234,7 @@ fn print_aligned_rows(headers: &[&str], rows: &[Vec<String>], indent: &str) {
 pub(crate) async fn list_servers(refresh: bool) -> Result<i32> {
     let mut client = connect_data_client(ClientAccess::AutoStart).await?;
     let response = client
-        .list_servers(rpc::ServerListRequest {})
+        .list_servers(rpc::ServerListRequest { refresh })
         .await?
         .into_inner();
 
@@ -213,14 +245,13 @@ pub(crate) async fn list_servers(refresh: bool) -> Result<i32> {
         // Backward-compatible fallback: print the flat server list.
         print_flat_server_list(&response.servers);
     }
-    let _ = refresh; // TODO: wire refresh flag to ServerListRequest when proto field is added
     Ok(0)
 }
 
 pub(crate) async fn list_servers_json(refresh: bool) -> Result<i32> {
     let mut client = connect_data_client(ClientAccess::AutoStart).await?;
     let response = client
-        .list_servers(rpc::ServerListRequest {})
+        .list_servers(rpc::ServerListRequest { refresh })
         .await?
         .into_inner();
     let value = serde_json::json!({
@@ -236,7 +267,6 @@ pub(crate) async fn list_servers_json(refresh: bool) -> Result<i32> {
         })).collect::<Vec<_>>())
     });
     println!("{}", serde_json::to_string(&value)?);
-    let _ = refresh;
     Ok(0)
 }
 

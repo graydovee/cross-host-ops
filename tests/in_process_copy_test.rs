@@ -30,14 +30,6 @@ fn payload_seeded(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 struct DownloadOutcome {
     begin: rpc::CopyBeginFile,
     data: Vec<u8>,
@@ -152,9 +144,20 @@ fn file_name(path: &Path) -> String {
 }
 
 fn stat_pair(path: &Path) -> (u64, i64) {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).expect("stat");
-    (meta.len(), meta.mtime())
+    #[cfg(unix)]
+    let mtime = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+    };
+    #[cfg(not(unix))]
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (meta.len(), mtime)
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +473,7 @@ async fn e2e_upload_resume_discards_partial_larger_than_source() {
 
     // A partial from a LARGER previous version of the file.
     let tmp = dir.join(format!("{name}.xho_tmp"));
-    std::fs::write(&tmp, &payload(100_000)).unwrap();
+    std::fs::write(&tmp, payload(100_000)).unwrap();
 
     let mut harness = InProcessRpcHarness::new().await;
     let probe_events = harness
@@ -496,7 +499,6 @@ fn upload_start(dest: &Path, name: &str, source: &[u8], mtime: i64) -> rpc::Copy
             mtime,
             partial_sha256: String::new(),
         }],
-        ..Default::default()
     }
 }
 

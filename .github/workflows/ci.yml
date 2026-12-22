@@ -28,21 +28,21 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
-      - name: cargo check
-        run: cargo check --target ${{ matrix.target }} --locked
+      - name: cargo clippy
+        run: cargo clippy --all-targets --target ${{ matrix.target }} --locked -- -D warnings
 
-      - name: cargo test (unix)
-        if: runner.os != 'Windows'
-        run: cargo test --target ${{ matrix.target }} --no-run
+      - name: cargo test
+        run: cargo test --workspace --target ${{ matrix.target }} --locked
 
       - name: cargo build binaries (windows)
         if: runner.os == 'Windows'
-        run: cargo build --target ${{ matrix.target }} --bin xho --bin xhod
+        run: cargo build --target ${{ matrix.target }} --bin xho --bin xhod --locked
 
       - name: cargo build release binaries (linux)
         if: runner.os == 'Linux'
-        run: cargo build --release --target ${{ matrix.target }} --bin xho --bin xhod
+        run: cargo build --release --target ${{ matrix.target }} --bin xho --bin xhod --locked
 
       - name: Upload Linux release binaries
         if: runner.os == 'Linux'

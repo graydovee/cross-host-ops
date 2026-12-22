@@ -16,9 +16,10 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use russh::keys::ssh_encoding::Encode;
-use russh::keys::{HashAlg, load_secret_key};
+use russh::keys::{HashAlg, PrivateKey, load_secret_key};
 
 use crate::config::expand_tilde;
+use crate::secure_fs;
 
 const VERSION: u32 = 1;
 const KDF: &str = "hkdf-sha256";
@@ -63,7 +64,8 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// Open an existing vault. Errors if the file does not exist.
+    /// Open an existing vault. Errors if the file does not exist or its header
+    /// advertises an unsupported version, KDF, or AEAD algorithm.
     pub fn open(path: &Path) -> Result<Self> {
         if !path.exists() {
             bail!(
@@ -75,13 +77,7 @@ impl Vault {
             .with_context(|| format!("failed to read vault {}", path.display()))?;
         let file: VaultFile = toml::from_str(&raw)
             .with_context(|| format!("failed to parse vault {}", path.display()))?;
-        if file.header.version != VERSION {
-            bail!(
-                "unsupported vault version {} (expected {})",
-                file.header.version,
-                VERSION
-            );
-        }
+        validate_header(&file.header)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -97,7 +93,8 @@ impl Vault {
         }
         let mut salt = [0u8; SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
-        let fingerprint = identity_fingerprint(key_source)?;
+        let key = load_identity(key_source)?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         Ok(Self {
             path: path.to_path_buf(),
             file: VaultFile {
@@ -124,7 +121,7 @@ impl Vault {
     }
 
     /// Decrypt and return the plaintext for `name`, deriving the key from
-    /// `key_source`.
+    /// `key_source` (loading and parsing the identity file once).
     pub fn get(&self, name: &str, key_source: &str) -> Result<Zeroizing<String>> {
         let entry = self
             .file
@@ -133,26 +130,7 @@ impl Vault {
             .ok_or_else(|| anyhow!("vault has no entry `{name}`"))?;
         let key = self.derive_key(key_source)?;
         let cipher = XChaCha20Poly1305::new((&*key).into());
-        let nonce_bytes = BASE64
-            .decode(&entry.nonce)
-            .context("vault entry nonce is not valid base64")?;
-        if nonce_bytes.len() != NONCE_LEN {
-            bail!("vault entry `{name}` has an invalid nonce length");
-        }
-        let ciphertext = BASE64
-            .decode(&entry.ciphertext)
-            .context("vault entry ciphertext is not valid base64")?;
-        let plaintext = cipher
-            .decrypt(XNonce::from_slice(&nonce_bytes), ciphertext.as_ref())
-            .map_err(|_| {
-                anyhow!(
-                    "failed to decrypt vault entry `{name}`; \
-                     the identity file may not match the one used to encrypt it"
-                )
-            })?;
-        let text = String::from_utf8(plaintext)
-            .map_err(|_| anyhow!("vault entry `{name}` did not decrypt to valid UTF-8"))?;
-        Ok(Zeroizing::new(text))
+        decrypt_entry(&cipher, name, entry)
     }
 
     /// Encrypt `plaintext` and store it under `name`, replacing any existing
@@ -160,57 +138,73 @@ impl Vault {
     pub fn set(&mut self, name: &str, plaintext: &str, key_source: &str) -> Result<()> {
         let key = self.derive_key(key_source)?;
         let cipher = XChaCha20Poly1305::new((&*key).into());
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce), plaintext.as_bytes())
-            .map_err(|_| anyhow!("failed to encrypt vault entry `{name}`"))?;
-        self.file.entries.insert(
-            name.to_string(),
-            Entry {
-                nonce: BASE64.encode(nonce),
-                ciphertext: BASE64.encode(ciphertext),
-            },
-        );
+        let entry = encrypt_entry(&cipher, name, plaintext)?;
+        self.file.entries.insert(name.to_string(), entry);
         Ok(())
     }
 
-    /// Re-encrypt every entry under a new identity file, updating the header
-    /// salt and fingerprint. Decrypts with `old_key_source`, re-encrypts with
-    /// `new_key_source`. Does not write to disk; call [`Vault::save`].
+    /// Atomically re-encrypt every entry under a new identity file, updating
+    /// the header salt and fingerprint only after all entries succeed.
+    ///
+    /// Loads each identity file once (instead of once per entry). Does not
+    /// write to disk; call [`Vault::save`] afterwards.
     pub fn rekey(&mut self, old_key_source: &str, new_key_source: &str) -> Result<()> {
-        // Decrypt everything with the old key first.
+        // 1. Derive the old cipher ONCE and decrypt all entries.
+        let old_key = self.derive_key(old_key_source)?;
+        let old_cipher = XChaCha20Poly1305::new((&*old_key).into());
         let mut plaintexts: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-        let names: Vec<String> = self.file.entries.keys().cloned().collect();
-        for name in &names {
-            plaintexts.insert(name.clone(), self.get(name, old_key_source)?);
+        for (name, entry) in &self.file.entries {
+            plaintexts.insert(name.clone(), decrypt_entry(&old_cipher, name, entry)?);
         }
-        // Rotate salt + fingerprint to the new identity.
-        let mut salt = [0u8; SALT_LEN];
-        rand::thread_rng().fill_bytes(&mut salt);
-        self.file.header.salt = BASE64.encode(salt);
-        self.file.header.key_fingerprint = identity_fingerprint(new_key_source)?;
-        self.file.entries.clear();
+
+        // 2. Load the new identity ONCE, generate a fresh salt, and derive the
+        //    new cipher before mutating `self.file`.
+        let new_identity = load_identity(new_key_source)?;
+        let new_fingerprint = new_identity.fingerprint(HashAlg::Sha256).to_string();
+        let mut new_salt = [0u8; SALT_LEN];
+        rand::thread_rng().fill_bytes(&mut new_salt);
+        let new_sym_key = derive_key_from_identity(&new_identity, &new_salt)?;
+        let new_cipher = XChaCha20Poly1305::new((&*new_sym_key).into());
+
+        // 3. Re-encrypt all entries into a fresh map so an error leaves
+        //    `self.file` untouched.
+        let mut new_entries: BTreeMap<String, Entry> = BTreeMap::new();
         for (name, plaintext) in &plaintexts {
-            self.set(name, plaintext, new_key_source)?;
+            new_entries.insert(name.clone(), encrypt_entry(&new_cipher, name, plaintext)?);
         }
+
+        let new_header = Header {
+            version: VERSION,
+            kdf: KDF.to_string(),
+            aead: AEAD.to_string(),
+            salt: BASE64.encode(new_salt),
+            key_fingerprint: new_fingerprint,
+        };
+
+        // 4. Commit atomically in memory.
+        self.file.header = new_header;
+        self.file.entries = new_entries;
         Ok(())
     }
 
-    /// Atomically write the vault to disk with 0600 permissions.
+    /// Atomically write the vault to disk with owner-only permissions (`0o600`
+    /// on Unix, owner-only SDDL DACL on Windows) while holding an exclusive
+    /// advisory lock on a sibling `.lock` file.
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+        let lock_path = vault_lock_path(&self.path);
+        let _lock = secure_fs::acquire_exclusive_lock(&lock_path)
+            .with_context(|| format!("failed to lock vault {}", lock_path.display()))?;
         let serialized = toml::to_string_pretty(&self.file).context("failed to serialize vault")?;
-        write_file_secure(&self.path, serialized.as_bytes())
+        secure_fs::atomic_write_secure(&self.path, serialized.as_bytes())
+            .with_context(|| format!("failed to write vault {}", self.path.display()))
     }
 
-    /// Derive the 32-byte symmetric key from the identity file and stored salt,
-    /// after verifying the identity matches the vault's fingerprint.
+    /// Derive the 32-byte symmetric key from the identity file and stored salt
+    /// in a single disk read/parse, verifying the identity matches the vault's
+    /// recorded fingerprint.
     fn derive_key(&self, key_source: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let fingerprint = identity_fingerprint(key_source)?;
+        let key = load_identity(key_source)?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         if fingerprint != self.file.header.key_fingerprint {
             bail!(
                 "identity file {} (fingerprint {}) does not match the one used for this vault \
@@ -223,18 +217,88 @@ impl Vault {
         let salt = BASE64
             .decode(&self.file.header.salt)
             .context("vault salt is not valid base64")?;
-        let ikm = identity_ikm(key_source)?;
-        let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-        let mut okm = Zeroizing::new([0u8; KEY_LEN]);
-        hk.expand(HKDF_INFO, okm.as_mut())
-            .map_err(|_| anyhow!("HKDF expand failed"))?;
-        Ok(okm)
+        derive_key_from_identity(&key, &salt)
     }
+}
+
+fn validate_header(header: &Header) -> Result<()> {
+    if header.version != VERSION {
+        bail!(
+            "unsupported vault version {} (expected {})",
+            header.version,
+            VERSION
+        );
+    }
+    if header.kdf != KDF {
+        bail!(
+            "unsupported vault KDF `{}` (expected `{}`)",
+            header.kdf,
+            KDF
+        );
+    }
+    if header.aead != AEAD {
+        bail!(
+            "unsupported vault AEAD `{}` (expected `{}`)",
+            header.aead,
+            AEAD
+        );
+    }
+    Ok(())
+}
+
+fn encrypt_entry(cipher: &XChaCha20Poly1305, name: &str, plaintext: &str) -> Result<Entry> {
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext.as_bytes())
+        .map_err(|_| anyhow!("failed to encrypt vault entry `{name}`"))?;
+    Ok(Entry {
+        nonce: BASE64.encode(nonce),
+        ciphertext: BASE64.encode(ciphertext),
+    })
+}
+
+fn decrypt_entry(
+    cipher: &XChaCha20Poly1305,
+    name: &str,
+    entry: &Entry,
+) -> Result<Zeroizing<String>> {
+    let nonce_bytes = BASE64
+        .decode(&entry.nonce)
+        .context("vault entry nonce is not valid base64")?;
+    if nonce_bytes.len() != NONCE_LEN {
+        bail!("vault entry `{name}` has an invalid nonce length");
+    }
+    let ciphertext = BASE64
+        .decode(&entry.ciphertext)
+        .context("vault entry ciphertext is not valid base64")?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(XNonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+            .map_err(|_| {
+                anyhow!(
+                    "failed to decrypt vault entry `{name}`; \
+                     the identity file may not match the one used to encrypt it"
+                )
+            })?,
+    );
+    let text = std::str::from_utf8(&plaintext)
+        .map_err(|_| anyhow!("vault entry `{name}` did not decrypt to valid UTF-8"))?;
+    Ok(Zeroizing::new(text.to_string()))
+}
+
+fn derive_key_from_identity(key: &PrivateKey, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let ikm = encode_identity_ikm(key)?;
+    let hk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+    let mut okm = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(HKDF_INFO, okm.as_mut())
+        .map_err(|_| anyhow!("HKDF expand failed"))?;
+    Ok(okm)
 }
 
 /// Load a private key, returning its parsed form. Surfaces a clear error if the
 /// key is passphrase-protected (the vault requires an unencrypted identity).
-fn load_identity(key_source: &str) -> Result<russh::keys::PrivateKey> {
+fn load_identity(key_source: &str) -> Result<PrivateKey> {
     let path = expand_tilde(key_source)?;
     load_secret_key(&path, None).with_context(|| {
         format!(
@@ -244,59 +308,31 @@ fn load_identity(key_source: &str) -> Result<russh::keys::PrivateKey> {
     })
 }
 
-/// SHA256 public-key fingerprint of the identity, e.g. `SHA256:...`.
-fn identity_fingerprint(key_source: &str) -> Result<String> {
-    let key = load_identity(key_source)?;
-    Ok(key.fingerprint(HashAlg::Sha256).to_string())
-}
-
 /// Stable, secret input keying material derived from the parsed private key.
 ///
 /// Uses the SSH wire encoding of `KeypairData`, which contains the algorithm
 /// and private scalar(s) but *not* the comment or the per-save checkint, so it
 /// stays constant across re-saves of the same key.
-fn identity_ikm(key_source: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let key = load_identity(key_source)?;
-    let mut ikm: Vec<u8> = Vec::new();
+fn encode_identity_ikm(key: &PrivateKey) -> Result<Zeroizing<Vec<u8>>> {
+    let mut ikm = Zeroizing::new(Vec::new());
     key.key_data()
-        .encode(&mut ikm)
+        .encode(&mut *ikm)
         .map_err(|e| anyhow!("failed to encode key material: {e}"))?;
-    Ok(Zeroizing::new(ikm))
+    Ok(ikm)
 }
 
-/// Write `bytes` to `path` atomically (temp file + rename) with 0600 perms.
-fn write_file_secure(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| anyhow!("vault path has no parent directory"))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("secrets")
-    ));
-    fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    set_owner_only(&tmp)?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_owner_only(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set permissions on {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_owner_only(_path: &Path) -> Result<()> {
-    Ok(())
+fn vault_lock_path(vault_path: &Path) -> PathBuf {
+    let parent = vault_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = vault_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secrets");
+    parent.join(format!(".{name}.lock"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::PrivateKey;
     use russh::keys::ssh_key::LineEnding;
 
     /// Generate a fresh unencrypted Ed25519 private key for tests.
@@ -324,6 +360,13 @@ mod tests {
         vault.set("db", "s3cr3t", &key).unwrap();
         vault.save().unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
         let reopened = Vault::open(&vault_path).unwrap();
         assert_eq!(&*reopened.get("db", &key).unwrap(), "s3cr3t");
         assert_eq!(reopened.list(), vec!["db".to_string()]);
@@ -345,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn rekey_migrates_entries() {
+    fn rekey_migrates_entries_and_is_atomic_on_error() {
         let dir = tempfile::tempdir().unwrap();
         let old = write_test_key(dir.path(), "id_old");
         let new = write_test_key(dir.path(), "id_new");
@@ -353,12 +396,38 @@ mod tests {
 
         let mut vault = Vault::open_or_init(&vault_path, &old).unwrap();
         vault.set("db", "s3cr3t", &old).unwrap();
+
+        // Failing rekey (missing new identity) must leave in-memory vault intact.
+        let missing = dir.path().join("does_not_exist").display().to_string();
+        assert!(vault.rekey(&old, &missing).is_err());
+        assert_eq!(&*vault.get("db", &old).unwrap(), "s3cr3t");
+
         vault.rekey(&old, &new).unwrap();
         vault.save().unwrap();
 
         let reopened = Vault::open(&vault_path).unwrap();
         assert!(reopened.get("db", &old).is_err());
         assert_eq!(&*reopened.get("db", &new).unwrap(), "s3cr3t");
+    }
+
+    #[test]
+    fn open_rejects_unsupported_kdf_or_aead() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = write_test_key(dir.path(), "id_ed25519");
+        let vault_path = dir.path().join("secrets");
+
+        let mut vault = Vault::open_or_init(&vault_path, &key).unwrap();
+        vault.set("k", "v", &key).unwrap();
+        vault.save().unwrap();
+
+        let raw = fs::read_to_string(&vault_path).unwrap();
+        let bad_kdf = raw.replace(KDF, "unknown-kdf");
+        fs::write(&vault_path, bad_kdf).unwrap();
+        assert!(Vault::open(&vault_path).is_err());
+
+        let bad_aead = raw.replace(AEAD, "unknown-aead");
+        fs::write(&vault_path, bad_aead).unwrap();
+        assert!(Vault::open(&vault_path).is_err());
     }
 
     #[test]
@@ -373,8 +442,10 @@ mod tests {
         key2.set_comment("different@comment");
         key2.write_openssh_file(&p2, LineEnding::LF).unwrap();
 
-        let ikm1 = identity_ikm(&p1.display().to_string()).unwrap();
-        let ikm2 = identity_ikm(&p2.display().to_string()).unwrap();
+        let k1 = load_identity(&p1.display().to_string()).unwrap();
+        let k2 = load_identity(&p2.display().to_string()).unwrap();
+        let ikm1 = encode_identity_ikm(&k1).unwrap();
+        let ikm2 = encode_identity_ikm(&k2).unwrap();
         assert_eq!(&*ikm1, &*ikm2);
     }
 }

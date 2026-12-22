@@ -209,7 +209,7 @@ impl server::Handler for MockHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: &ssh_key::PublicKey,
+        _key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         // Test-only bastion: accept any offered key.
         Ok(Auth::Accept)
@@ -218,10 +218,12 @@ impl server::Handler for MockHandler {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _session: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channel = Some(channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(

@@ -112,6 +112,7 @@ pub trait OutputSink: Send {
 /// - Info/Error events → CLI stderr
 /// - ExitStatus → no output (used for exit code)
 /// - Other events → CLI stderr as formatted text
+#[derive(Default)]
 pub struct TextSink;
 
 impl TextSink {
@@ -174,11 +175,47 @@ impl OutputSink for TextSink {
 ///
 /// Every event is serialized as a single JSON object terminated by `\n`.
 /// The CLI's stderr is reserved for genuine bugs (panics, unhandled errors).
+#[derive(Default)]
 pub struct JsonSink;
 
 impl JsonSink {
     pub fn new() -> Self {
         JsonSink
+    }
+}
+
+/// Concrete CLI sink dispatching between text and NDJSON modes without boxing.
+pub enum CliOutputSink {
+    Text(TextSink),
+    Json(JsonSink),
+}
+
+impl CliOutputSink {
+    pub fn for_format(format: crate::cli::OutputFormat) -> Self {
+        match format {
+            crate::cli::OutputFormat::Text => Self::Text(TextSink::new()),
+            crate::cli::OutputFormat::Json => Self::Json(JsonSink::new()),
+        }
+    }
+
+    pub fn is_json(&self) -> bool {
+        matches!(self, Self::Json(_))
+    }
+}
+
+impl OutputSink for CliOutputSink {
+    fn emit(&self, event: &CliEvent) {
+        match self {
+            Self::Text(sink) => sink.emit(event),
+            Self::Json(sink) => sink.emit(event),
+        }
+    }
+
+    fn finish(&self) {
+        match self {
+            Self::Text(sink) => sink.finish(),
+            Self::Json(sink) => sink.finish(),
+        }
     }
 }
 

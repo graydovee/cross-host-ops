@@ -108,24 +108,25 @@ impl CopyProgressReporter {
     fn finish_current(&mut self) {
         if let Some(current) = self.current.take() {
             if current.completed {
+                // Switch to a clean final template so `{msg}` only holds the
+                // file name and percentage/bytes are never rendered twice.
+                let done_style = ProgressStyle::with_template(
+                    "{msg} {percent:>3}% {bytes}/{total_bytes} {elapsed_precise}",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar());
+                current.bar.set_style(done_style);
                 current.bar.set_position(current.size);
-                current.bar.finish_with_message(format!(
-                    "{} 100% {}/{}",
-                    current.name,
-                    human_bytes(current.size),
-                    human_bytes(current.size)
-                ));
+                current.bar.finish_with_message(current.name);
             } else {
-                // Incomplete (error/unwind path): report the REAL position.
-                // Snapping to 100% here would hide truncated transfers.
-                let percent = (current.bytes.saturating_mul(100) / current.size.max(1)).min(100);
-                current.bar.abandon_with_message(format!(
-                    "{} {}% {}/{} (incomplete)",
-                    current.name,
-                    percent,
-                    human_bytes(current.bytes),
-                    human_bytes(current.size)
-                ));
+                // Incomplete (error/unwind path): report the real byte count
+                // without snapping to 100% or duplicating percentage/bytes.
+                let incomplete_style = ProgressStyle::with_template(
+                    "{msg} {percent:>3}% {bytes}/{total_bytes} (incomplete)",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar());
+                current.bar.set_style(incomplete_style);
+                current.bar.set_position(current.bytes);
+                current.bar.abandon_with_message(current.name);
             }
         }
     }
@@ -134,21 +135,6 @@ impl CopyProgressReporter {
 impl Drop for CopyProgressReporter {
     fn drop(&mut self) {
         self.finish_current();
-    }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{}{}", bytes, UNITS[unit])
-    } else {
-        format!("{value:.1}{}", UNITS[unit])
     }
 }
 
@@ -200,29 +186,25 @@ mod tests {
     }
 
     #[test]
-    fn copy_progress_reporter_finish_file_marks_completed() {
-        // finish_file is only called on EndFile/EndOfStream — the file is
-        // complete, so the final line may legitimately show 100%.
+    fn copy_progress_reporter_finish_file_does_not_duplicate_percent_in_message() {
         let mut reporter = CopyProgressReporter::new_for_test(true);
         reporter.begin_file("done.bin", 100, 0);
         reporter.add_bytes(60);
+        let bar_handle = reporter.current.as_ref().unwrap().bar.clone();
         reporter.finish_file();
         assert_eq!(reporter.current_name(), None);
+        assert_eq!(bar_handle.message(), "done.bin");
+        assert_eq!(bar_handle.position(), 100);
     }
 
     #[test]
     fn copy_progress_reporter_drop_without_finish_keeps_real_position() {
-        // Dropping mid-transfer (error path) must not snap to 100% — the
-        // reporter only tracks internal state here, so assert it still knows
-        // the in-flight file after Drop ran on a copy of itself.
-        let mut reporter = CopyProgressReporter::new_for_test(true);
-        reporter.begin_file("partial.bin", 100, 0);
-        reporter.add_bytes(58);
-        assert_eq!(reporter.current_bytes(), Some(58));
         let mut dropped = CopyProgressReporter::new_for_test(true);
         dropped.begin_file("partial.bin", 100, 0);
         dropped.add_bytes(58);
-        drop(dropped); // must not panic; hidden draw target
-        assert_eq!(reporter.current_bytes(), Some(58));
+        let bar_handle = dropped.current.as_ref().unwrap().bar.clone();
+        drop(dropped);
+        assert_eq!(bar_handle.message(), "partial.bin");
+        assert_eq!(bar_handle.position(), 58);
     }
 }

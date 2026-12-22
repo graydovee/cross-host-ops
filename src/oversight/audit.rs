@@ -2,26 +2,34 @@
 //! performs (exec, copy, session tunnel, transparent proxy), including source
 //! identity (peer address, SSH user, key fingerprint) and result.
 //!
-//! The audit sink is an independent non-blocking file appender — it is fully
-//! decoupled from the `tracing` debug log. Like the debug log it follows the
-//! SIGHUP-driven rotation convention via [`reopen_audit_output`].
+//! The audit sink uses a dedicated bounded background writer thread (`xho-audit`)
+//! with built-in size-based rotation (20 MiB, 5 backups), owner-only file
+//! permissions (`0o600` / Windows SDDL), drop counting with rate-limited
+//! warnings, SIGHUP reopen (including dynamic path updates), and an owned
+//! [`AuditGuard`] that deterministically flushes and joins the worker thread
+//! on shutdown.
 
-use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use parking_lot::Mutex;
 use serde::Serialize;
-use std::io::Write;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder};
 use uuid::Uuid;
 
 use crate::config::AuditConfig;
+use crate::logging::{DEFAULT_MAX_LOG_BACKUPS, DEFAULT_MAX_LOG_BYTES, RotatingFileWriter};
+
+/// Bounded queue depth between async RPC handlers and the background audit
+/// writer thread.
+const AUDIT_QUEUE_CAPACITY: usize = 4096;
 
 /// One audit record. Serialized as a single JSON line. All optional fields use
 /// `skip_serializing_if` so records stay compact.
@@ -156,65 +164,180 @@ impl AuditEvent {
 }
 
 // ---------------------------------------------------------------------------
-// AuditSink — cheaply-cloned handle wrapping the global appender state.
+// Background audit worker & owned AuditGuard
 // ---------------------------------------------------------------------------
 
-struct AuditState {
-    writer: NonBlocking,
-    guard: WorkerGuard,
-    enabled: bool,
-    include_identity: bool,
-    path: PathBuf,
+enum AuditMsg {
+    Line(Vec<u8>),
+    Shutdown,
 }
 
-static AUDIT_STATE: OnceLock<Mutex<AuditState>> = OnceLock::new();
-static AUDIT_ENABLED: AtomicBool = AtomicBool::new(false);
+struct AuditSinkHandle {
+    tx: SyncSender<AuditMsg>,
+    writer: RotatingFileWriter,
+    path: PathBuf,
+    generation: u64,
+}
 
-/// Initialize the audit sink from configuration. Called once at daemon start.
-/// Returns nothing — the sink is accessed globally via [`record`].
-pub fn init_audit(config: &AuditConfig) -> Result<()> {
-    let (resolved_path, writer, guard) = build_appender(config)?;
+static AUDIT_SINK: OnceLock<Mutex<Option<AuditSinkHandle>>> = OnceLock::new();
+static AUDIT_ENABLED: AtomicBool = AtomicBool::new(false);
+static AUDIT_INCLUDE_IDENTITY: AtomicBool = AtomicBool::new(true);
+static AUDIT_DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn sink_cell() -> &'static Mutex<Option<AuditSinkHandle>> {
+    AUDIT_SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Owned guard for the active audit worker thread.
+///
+/// Dropping this guard removes the sink handle, signals the background writer
+/// thread to drain and flush every queued record, and joins the thread before
+/// returning.
+pub struct AuditGuard {
+    generation: u64,
+    tx: Option<SyncSender<AuditMsg>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AuditGuard {
+    /// A no-op guard for tests or disabled audit sinks.
+    pub fn none() -> Self {
+        Self {
+            generation: 0,
+            tx: None,
+            worker: None,
+        }
+    }
+}
+
+impl Drop for AuditGuard {
+    fn drop(&mut self) {
+        // Clear the global handle if it still belongs to this generation.
+        if self.generation != 0 {
+            let mut slot = sink_cell().lock();
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.generation == self.generation)
+            {
+                *slot = None;
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            // Best-effort shutdown sentinel; dropping `tx` also closes the channel.
+            let _ = tx.send(AuditMsg::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Initialize the audit sink from configuration and return an owned
+/// [`AuditGuard`].
+///
+/// The caller must retain the guard until daemon shutdown so all buffered
+/// audit records are flushed deterministically on exit.
+pub fn init_audit(config: &AuditConfig) -> Result<AuditGuard> {
+    let resolved_path = resolve_audit_path(config)?;
+    let writer = RotatingFileWriter::open(
+        resolved_path.clone(),
+        DEFAULT_MAX_LOG_BYTES,
+        DEFAULT_MAX_LOG_BACKUPS,
+        true,
+    )
+    .with_context(|| format!("failed to open audit log {}", resolved_path.display()))?;
+
+    let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_QUEUE_CAPACITY);
+    let mut worker_writer = writer.clone();
+    let worker = thread::Builder::new()
+        .name("xho-audit".to_string())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    AuditMsg::Line(bytes) => {
+                        let _ = worker_writer.write_all(&bytes);
+                        let _ = worker_writer.flush();
+                    }
+                    AuditMsg::Shutdown => {
+                        // Drain any remaining lines queued before Shutdown.
+                        while let Ok(AuditMsg::Line(bytes)) = rx.try_recv() {
+                            let _ = worker_writer.write_all(&bytes);
+                        }
+                        let _ = worker_writer.flush();
+                        break;
+                    }
+                }
+            }
+            let _ = worker_writer.flush();
+        })
+        .context("failed to spawn xho-audit worker thread")?;
+
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     AUDIT_ENABLED.store(config.enabled, Ordering::Relaxed);
-    let state = AuditState {
+    AUDIT_INCLUDE_IDENTITY.store(config.include_identity, Ordering::Relaxed);
+
+    let handle = AuditSinkHandle {
+        tx: tx.clone(),
         writer,
-        guard,
-        enabled: config.enabled,
-        include_identity: config.include_identity,
         path: resolved_path.clone(),
+        generation,
     };
-    // If already initialized (e.g. tests), the first wins; that's fine.
-    let _ = AUDIT_STATE.set(Mutex::new(state));
+    *sink_cell().lock() = Some(handle);
+
     tracing::info!(
         enabled = config.enabled,
         path = %resolved_path.display(),
         "audit sink initialized"
     );
+    Ok(AuditGuard {
+        generation,
+        tx: Some(tx),
+        worker: Some(worker),
+    })
+}
+
+/// Re-open the audit file at its stored path (or switch to `new_path` if
+/// provided). Safe for SIGHUP logrotate workflows.
+pub fn reopen_audit_output_with(new_path: Option<PathBuf>) -> Result<()> {
+    let (writer, target_path) = {
+        let mut slot = sink_cell().lock();
+        let handle = slot
+            .as_mut()
+            .ok_or_else(|| anyhow!("audit is not initialized"))?;
+        if let Some(ref p) = new_path {
+            handle.path = p.clone();
+        }
+        (handle.writer.clone(), handle.path.clone())
+    };
+    writer
+        .reopen(Some(target_path.clone()))
+        .with_context(|| format!("failed to reopen audit log {}", target_path.display()))?;
     Ok(())
 }
 
 /// Re-open the audit file at the stored path (SIGHUP rotation hook).
 pub fn reopen_audit_output() -> Result<()> {
-    let state = AUDIT_STATE
-        .get()
-        .ok_or_else(|| anyhow!("audit is not initialized"))?;
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("audit state mutex is poisoned"))?;
-    let (path, writer, guard) =
-        build_appender_at(&state.path, state.enabled, state.include_identity)?;
-    state.writer = writer;
-    state.guard = guard;
-    state.path = path;
-    Ok(())
+    reopen_audit_output_with(None)
 }
 
-/// Update the enabled flag from a hot-reloaded config.
+/// Async SIGHUP helper that runs audit file reopen on Tokio's blocking pool,
+/// applying any updated `audit.path` from the reloaded configuration.
+pub async fn reopen_audit_output_async(config: &AuditConfig) -> Result<()> {
+    let new_path = resolve_audit_path(config)?;
+    tokio::task::spawn_blocking(move || reopen_audit_output_with(Some(new_path)))
+        .await
+        .context("audit reopen task failed")?
+}
+
+/// Update the enabled and identity flags from a hot-reloaded config.
 pub fn apply_config(config: &AuditConfig) {
     AUDIT_ENABLED.store(config.enabled, Ordering::Relaxed);
-    if let Some(state) = AUDIT_STATE.get() {
-        if let Ok(mut state) = state.lock() {
-            state.enabled = config.enabled;
-            state.include_identity = config.include_identity;
+    AUDIT_INCLUDE_IDENTITY.store(config.include_identity, Ordering::Relaxed);
+    if let Ok(resolved) = resolve_audit_path(config) {
+        let mut slot = sink_cell().lock();
+        if let Some(handle) = slot.as_mut() {
+            handle.path = resolved;
         }
     }
 }
@@ -225,38 +348,49 @@ pub fn is_enabled() -> bool {
     AUDIT_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Total number of audit events dropped due to queue saturation since startup.
+pub fn dropped_event_count() -> u64 {
+    AUDIT_DROPPED_EVENTS.load(Ordering::Relaxed)
+}
+
 /// Record one audit event as a JSON line. No-op when audit is disabled.
+///
+/// Uses a non-blocking send to the dedicated writer thread; if the queue is
+/// saturated, increments [`dropped_event_count`] and emits a rate-limited
+/// warning rather than dropping silently.
 pub fn record(event: &AuditEvent) {
     if !is_enabled() {
         return;
     }
-    let Some(state) = AUDIT_STATE.get() else {
-        return;
+    let tx = {
+        let slot = sink_cell().lock();
+        let Some(handle) = slot.as_ref() else {
+            return;
+        };
+        handle.tx.clone()
     };
     let Ok(mut line) = serde_json::to_string(event) else {
         return;
     };
     line.push('\n');
-    // Clone the channel-backed writer out of the mutex so we hold the lock
-    // only briefly. NonBlocking is lossy-by-default, so write_all never blocks.
-    let mut writer = {
-        let state = state.lock();
-        let Ok(state) = state else {
-            return;
-        };
-        state.writer.clone()
-    };
-    let _ = writer.write_all(line.as_bytes());
+    if let Err(err) = tx.try_send(AuditMsg::Line(line.into_bytes())) {
+        let total = AUDIT_DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+        // Log on the first drop and every power-of-two / 1000th drop to avoid
+        // flooding logs during a burst.
+        if total == 1 || total.is_power_of_two() || total.is_multiple_of(1000) {
+            let reason = match err {
+                TrySendError::Full(_) => "queue full",
+                TrySendError::Disconnected(_) => "worker disconnected",
+            };
+            tracing::warn!(dropped_total = total, reason, "audit event dropped");
+        }
+    }
 }
 
-/// Globally accessible helper for callers that want the configured identity
-/// flag without holding a config reference.
+/// Globally accessible lock-free helper for callers checking whether caller
+/// identity fields should be recorded.
 pub fn include_identity() -> bool {
-    AUDIT_STATE
-        .get()
-        .and_then(|s| s.lock().ok())
-        .map(|s| s.include_identity)
-        .unwrap_or(true)
+    AUDIT_INCLUDE_IDENTITY.load(Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -275,43 +409,6 @@ fn resolve_audit_path(config: &AuditConfig) -> Result<PathBuf> {
     Ok(PathBuf::from(crate::config::expand_tilde(&raw)?))
 }
 
-fn build_appender(config: &AuditConfig) -> Result<(PathBuf, NonBlocking, WorkerGuard)> {
-    let path = resolve_audit_path(config)?;
-    build_appender_at(&path, config.enabled, config.include_identity)
-}
-
-fn build_appender_at(
-    path: &PathBuf,
-    _enabled: bool,
-    _include_identity: bool,
-) -> Result<(PathBuf, NonBlocking, WorkerGuard)> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid audit log path {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid audit log path {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create audit log directory {}", parent.display()))?;
-    let appender = tracing_appender::rolling::never(parent, file_name);
-    // A non-blocking, lossy writer: never blocks the audit caller. Dropped
-    // lines under extreme backpressure are acceptable for an audit log.
-    let (writer, guard) = NonBlockingBuilder::default()
-        .thread_name("xho-audit")
-        .finish(appender);
-    #[cfg(unix)]
-    if path.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!(
-                "failed to restrict audit log permissions {}",
-                path.display()
-            )
-        })?;
-    }
-    Ok((path.clone(), writer, guard))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,15 +416,10 @@ mod tests {
 
     #[test]
     fn zero_config_audit_path_expands_tilde() {
-        // The zero-config default is the literal string "~/.xho/audit.jsonl";
-        // it must resolve against the home directory, not create a literal
-        // "~" directory relative to the daemon's working directory.
         let path = resolve_audit_path(&AuditConfig::default()).unwrap();
         assert!(!path.starts_with("~"));
         assert!(path.ends_with(".xho/audit.jsonl"));
 
-        // A user-configured tilde path resolves too, and absolute paths and
-        // whitespace-only overrides fall back to the default.
         let configured = AuditConfig {
             path: Some("~/logs/audit.jsonl".to_string()),
             ..AuditConfig::default()
@@ -365,21 +457,17 @@ mod tests {
         assert_eq!(v["status"], "started");
         assert_eq!(v["execution_id"], "abc");
         assert_eq!(v["command"], "ls -l");
-        // optional unset fields are skipped
         assert!(v.get("exit_code").is_none());
         assert!(v.get("direction").is_none());
-        // core fields always present
         assert!(v["ts"].is_string());
         assert!(v["event_id"].is_string());
     }
 
     #[test]
     fn record_is_noop_when_disabled() {
-        // Don't call init_audit (would clobber global state in other tests);
-        // just ensure record() on an uninitialized/disabled sink doesn't panic.
         AUDIT_ENABLED.store(false, Ordering::Relaxed);
         let ev = AuditEvent::new("control-plane", "exec", "completed");
-        record(&ev); // must not panic
+        record(&ev);
     }
 
     #[test]
@@ -390,49 +478,45 @@ mod tests {
         assert!(c.path.is_none());
     }
 
-    #[tokio::test]
-    async fn init_and_record_writes_jsonl() {
-        use std::time::Duration;
-        // Skip if audit was already initialized by a prior test (OnceLock).
-        if AUDIT_STATE.get().is_some() {
-            eprintln!("skipping init_and_record_writes_jsonl: audit already initialized");
-            return;
-        }
+    #[test]
+    fn init_record_and_drop_guard_flushes_deterministically() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("audit.jsonl");
-        let mut cfg = AuditConfig::default();
-        cfg.path = Some(path.display().to_string());
-        cfg.enabled = true;
-        init_audit(&cfg).expect("init");
-
-        let mut ev = AuditEvent::new("control-plane", "exec", "completed");
-        ev.execution_id = Some("test-123".to_string());
-        ev.exit_code = Some(0);
-        ev.caller_peer = Some("127.0.0.1:12345".to_string());
-        ev.caller_ssh_user = Some("alice".to_string());
-        record(&ev);
-
-        // The non-blocking writer flushes on a background thread; poll the file.
-        let mut attempts = 0;
-        let content = loop {
-            attempts += 1;
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if !content.is_empty() {
-                    break content;
-                }
-            }
-            if attempts > 50 {
-                panic!("audit file was not written after 50 attempts");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let cfg = AuditConfig {
+            path: Some(path.display().to_string()),
+            enabled: true,
+            include_identity: true,
         };
+        {
+            let _guard = init_audit(&cfg).expect("init");
+            assert!(include_identity());
+
+            let mut ev = AuditEvent::new("control-plane", "exec", "completed");
+            ev.execution_id = Some("test-123".to_string());
+            ev.exit_code = Some(0);
+            ev.duration_ms = Some(42);
+            ev.caller_peer = Some("127.0.0.1:12345".to_string());
+            ev.caller_ssh_user = Some("alice".to_string());
+            record(&ev);
+            // Dropping `_guard` joins the worker thread after flushing!
+        }
+
+        let content = std::fs::read_to_string(&path).expect("audit file written");
         let line = content.lines().next().expect("at least one line");
         let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
         assert_eq!(v["op"], "exec");
         assert_eq!(v["status"], "completed");
         assert_eq!(v["execution_id"], "test-123");
         assert_eq!(v["exit_code"], 0);
+        assert_eq!(v["duration_ms"], 42);
         assert_eq!(v["caller_peer"], "127.0.0.1:12345");
         assert_eq!(v["caller_ssh_user"], "alice");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -7,7 +7,7 @@
 use clap::Parser;
 use proptest::prelude::*;
 
-use xho::cli::{ArunCli, ArunCommand};
+use xho::cli::{XhoCli, XhoCommand};
 
 // ---------------------------------------------------------------------------
 // Proptest strategies
@@ -58,10 +58,10 @@ proptest! {
         args_combined.extend(cmd.clone());
 
         // Parse with `-it`
-        let cli_combined = ArunCli::try_parse_from(&args_combined);
+        let cli_combined = XhoCli::try_parse_from(&args_combined);
         prop_assert!(
             cli_combined.is_ok(),
-            "ArunCli::try_parse_from failed for -it args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for -it args {:?}: {:?}",
             args_combined,
             cli_combined.err()
         );
@@ -69,7 +69,7 @@ proptest! {
 
         // Verify -it produces both tty=true and stdin=true
         match &cli_combined.command {
-            ArunCommand::Exec { tty, stdin, no_tty, no_stdin, .. } => {
+            XhoCommand::Exec { tty, stdin, no_tty, no_stdin, .. } => {
                 prop_assert!(
                     *tty,
                     "parsing with -it should set tty=true, got false"
@@ -104,10 +104,10 @@ proptest! {
         args_separate.extend(cmd.clone());
 
         // Parse with `-i -t`
-        let cli_separate = ArunCli::try_parse_from(&args_separate);
+        let cli_separate = XhoCli::try_parse_from(&args_separate);
         prop_assert!(
             cli_separate.is_ok(),
-            "ArunCli::try_parse_from failed for -i -t args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for -i -t args {:?}: {:?}",
             args_separate,
             cli_separate.err()
         );
@@ -115,7 +115,7 @@ proptest! {
 
         // Verify -i -t also produces both tty=true and stdin=true
         match &cli_separate.command {
-            ArunCommand::Exec { tty, stdin, no_tty, no_stdin, .. } => {
+            XhoCommand::Exec { tty, stdin, no_tty, no_stdin, .. } => {
                 prop_assert!(
                     *tty,
                     "parsing with -i -t should set tty=true, got false"

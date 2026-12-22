@@ -63,11 +63,11 @@ proptest! {
 
             // The last event should be either an ExitStatus or an Error
             let last = events.last().unwrap();
-            let is_terminal = match &last.event {
-                Some(rpc::execute_response::Event::ExitStatus(_)) => true,
-                Some(rpc::execute_response::Event::Error(_)) => true,
-                _ => false,
-            };
+            let is_terminal = matches!(
+                &last.event,
+                Some(rpc::execute_response::Event::ExitStatus(_))
+                    | Some(rpc::execute_response::Event::Error(_))
+            );
             prop_assert!(
                 is_terminal,
                 "last execute response event should be ExitStatus or Error, got: {:?}",

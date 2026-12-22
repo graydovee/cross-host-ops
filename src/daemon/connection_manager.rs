@@ -13,21 +13,6 @@ pub enum ConnectionStage {
     Started,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RetryDecision {
-    Retry,
-    DoNotRetry,
-}
-
-impl ConnectionStage {
-    pub(crate) fn retry_decision(self) -> RetryDecision {
-        match self {
-            Self::Connect | Self::Prepare => RetryDecision::Retry,
-            Self::Started => RetryDecision::DoNotRetry,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionStatusSnapshot {
     pub(crate) key: String,
@@ -109,11 +94,12 @@ impl<T> ManagedSingleton<T> {
         let resource = Arc::new(create().await?);
         let generation = self.allocate_generation();
         let now = Instant::now();
-        self.inner.lock().await.replace(SingletonEntry {
+        let prev = self.inner.lock().await.replace(SingletonEntry {
             resource: resource.clone(),
             generation,
             last_used: now,
         });
+        drop(prev);
         Ok(SingletonLease {
             resource,
             generation,
@@ -121,15 +107,17 @@ impl<T> ManagedSingleton<T> {
     }
 
     pub(crate) async fn invalidate_generation(&self, generation: u64) -> bool {
-        let mut guard = self.inner.lock().await;
-        let should_clear = guard
-            .as_ref()
-            .map(|entry| entry.generation == generation)
-            .unwrap_or(false);
-        if should_clear {
-            *guard = None;
-        }
-        should_clear
+        let evicted = {
+            let mut guard = self.inner.lock().await;
+            let should_clear = guard
+                .as_ref()
+                .map(|entry| entry.generation == generation)
+                .unwrap_or(false);
+            if should_clear { guard.take() } else { None }
+        };
+        let cleared = evicted.is_some();
+        drop(evicted);
+        cleared
     }
 
     pub(crate) async fn current_generation(&self) -> Option<u64> {
@@ -137,31 +125,28 @@ impl<T> ManagedSingleton<T> {
         guard.as_ref().map(|entry| entry.generation)
     }
 
-    pub(crate) async fn checkout_generation(&self, generation: u64) -> Option<SingletonLease<T>> {
-        let mut guard = self.inner.lock().await;
-        let entry = guard.as_mut()?;
-        if entry.generation != generation {
-            return None;
-        }
-        entry.last_used = Instant::now();
-        Some(SingletonLease {
-            resource: entry.resource.clone(),
-            generation: entry.generation,
-        })
+    pub(crate) async fn prune_idle(&self, max_idle: Duration) -> bool {
+        self.prune_idle_with(max_idle, |_| true).await
     }
 
-    pub(crate) async fn prune_idle(&self, max_idle: Duration) -> bool {
-        let mut guard = self.inner.lock().await;
-        let should_clear = guard
-            .as_ref()
-            .map(|entry| {
-                Arc::strong_count(&entry.resource) == 1 && entry.last_used.elapsed() > max_idle
-            })
-            .unwrap_or(false);
-        if should_clear {
-            *guard = None;
-        }
-        should_clear
+    pub(crate) async fn prune_idle_with<F>(&self, max_idle: Duration, is_alive: F) -> bool
+    where
+        F: Fn(&T) -> bool,
+    {
+        let evicted = {
+            let mut guard = self.inner.lock().await;
+            let should_clear = guard
+                .as_ref()
+                .map(|entry| {
+                    Arc::strong_count(&entry.resource) == 1
+                        && (entry.last_used.elapsed() > max_idle || !is_alive(&entry.resource))
+                })
+                .unwrap_or(false);
+            if should_clear { guard.take() } else { None }
+        };
+        let cleared = evicted.is_some();
+        drop(evicted);
+        cleared
     }
 
     pub(crate) async fn status_snapshot(&self, key: impl Into<String>) -> ConnectionStatusSnapshot {
@@ -347,6 +332,10 @@ where
                         inner: self.inner.clone(),
                     };
                     let notified = notify.notified();
+                    tokio::pin!(notified);
+                    // Register in the Notify waiter queue BEFORE re-checking state so
+                    // concurrent notify_one()/notify_waiters() calls cannot be lost.
+                    notified.as_mut().enable();
                     if self.has_idle_or_permit(&key) {
                         continue;
                     }
@@ -380,78 +369,57 @@ where
         state.notify.notify_one();
     }
 
-    pub(crate) fn invalidate_generation(&self, key: &K, generation: u64) -> bool {
-        let mut inner = self.inner.lock();
-        let Some(state) = inner.get_mut(key) else {
-            return false;
-        };
-        let before = state.idle.len();
-        state.idle.retain(|entry| entry.generation != generation);
-        let changed = before != state.idle.len();
-        if changed {
-            state.notify.notify_waiters();
-        }
-        changed
-    }
-
-    pub(crate) fn discard_idle_where<F>(&self, should_discard: F) -> usize
-    where
-        F: Fn(&T) -> bool,
-    {
-        let mut inner = self.inner.lock();
-        let mut discarded = 0usize;
-        for state in inner.values_mut() {
-            let before = state.idle.len();
-            state.idle.retain(|entry| !should_discard(&entry.resource));
-            let removed = before.saturating_sub(state.idle.len());
-            if removed > 0 {
-                discarded += removed;
-                state.notify.notify_waiters();
+    pub(crate) fn discard(&self, mut lease: PoolLease<K, T>) {
+        let resource = lease.resource.take();
+        let permit = lease.permit.take();
+        drop(permit);
+        {
+            let mut inner = self.inner.lock();
+            let remove_key = if let Some(state) = inner.get_mut(&lease.key) {
+                state.active = state.active.saturating_sub(1);
+                state.notify.notify_one();
+                state.active == 0 && state.idle.is_empty() && state.waiters == 0
+            } else {
+                false
+            };
+            if remove_key {
+                inner.remove(&lease.key);
             }
         }
-        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty() || state.waiters > 0);
-        discarded
-    }
-
-    pub(crate) fn discard(&self, mut lease: PoolLease<K, T>) {
-        lease.resource.take();
-        lease.permit.take();
-        let mut inner = self.inner.lock();
-        let remove_key = if let Some(state) = inner.get_mut(&lease.key) {
-            state.active = state.active.saturating_sub(1);
-            state.notify.notify_one();
-            state.active == 0 && state.idle.is_empty() && state.waiters == 0
-        } else {
-            false
-        };
-        if remove_key {
-            inner.remove(&lease.key);
-        }
+        drop(resource);
     }
 
     pub(crate) fn prune_idle_with<F>(&self, is_alive: F)
     where
         F: Fn(&T) -> bool,
     {
-        let mut inner = self.inner.lock();
-        for state in inner.values_mut() {
-            let before = state.idle.len();
-            state.idle.retain(|entry| {
-                entry.last_used.elapsed() < self.max_idle && is_alive(&entry.resource)
-            });
-            if before != state.idle.len() {
-                state.notify.notify_waiters();
+        let mut evicted = Vec::new();
+        {
+            let mut inner = self.inner.lock();
+            for state in inner.values_mut() {
+                let mut kept = Vec::with_capacity(state.idle.len());
+                let mut removed = 0usize;
+                for entry in state.idle.drain(..) {
+                    if entry.last_used.elapsed() < self.max_idle && is_alive(&entry.resource) {
+                        kept.push(entry);
+                    } else {
+                        let PoolEntry {
+                            resource, permit, ..
+                        } = entry;
+                        drop(permit);
+                        evicted.push(resource);
+                        removed += 1;
+                    }
+                }
+                state.idle = kept;
+                if removed > 0 {
+                    state.notify.notify_waiters();
+                }
             }
+            inner
+                .retain(|_, state| state.active > 0 || !state.idle.is_empty() || state.waiters > 0);
         }
-        inner.retain(|_, state| state.active > 0 || !state.idle.is_empty() || state.waiters > 0);
-    }
-
-    pub(crate) fn total_entries(&self) -> usize {
-        let inner = self.inner.lock();
-        inner
-            .values()
-            .map(|state| state.active + state.idle.len())
-            .sum()
+        drop(evicted);
     }
 
     pub(crate) fn status_snapshot_with<F>(&self, key_label: F) -> Vec<ConnectionStatusSnapshot>
@@ -472,34 +440,57 @@ where
     }
 
     fn try_checkout_or_acquire(&self, key: &K) -> CheckoutAttempt<K, T> {
-        let mut inner = self.inner.lock();
-        let state = inner
-            .entry(key.clone())
-            .or_insert_with(|| PoolState::new(self.capacity));
-        if let Some(entry) = state.idle.pop() {
-            state.active += 1;
-            state.latest_generation = state.latest_generation.max(entry.generation);
-            return CheckoutAttempt::Idle(PoolLease {
-                key: key.clone(),
-                resource: Some(entry.resource),
-                generation: entry.generation,
-                permit: Some(entry.permit),
-                inner: self.inner.clone(),
-            });
-        }
-        match state.semaphore.clone().try_acquire_owned() {
-            Ok(permit) => {
-                state.active += 1;
-                CheckoutAttempt::Acquired(permit)
+        let mut expired = Vec::new();
+        let attempt = {
+            let mut inner = self.inner.lock();
+            let state = inner
+                .entry(key.clone())
+                .or_insert_with(|| PoolState::new(self.capacity));
+            let mut found = None;
+            while let Some(entry) = state.idle.pop() {
+                if entry.last_used.elapsed() < self.max_idle {
+                    state.active += 1;
+                    state.latest_generation = state.latest_generation.max(entry.generation);
+                    found = Some(CheckoutAttempt::Idle(PoolLease {
+                        key: key.clone(),
+                        resource: Some(entry.resource),
+                        generation: entry.generation,
+                        permit: Some(entry.permit),
+                        inner: self.inner.clone(),
+                    }));
+                    break;
+                }
+                // Release semaphore permit immediately so try_acquire_owned sees freed
+                // capacity, while deferring resource Drop until after the lock drops.
+                let PoolEntry {
+                    resource, permit, ..
+                } = entry;
+                drop(permit);
+                expired.push(resource);
             }
-            Err(TryAcquireError::NoPermits) => {
-                state.waiters += 1;
-                CheckoutAttempt::Wait(state.notify.clone())
+            if !expired.is_empty() {
+                state.notify.notify_waiters();
             }
-            Err(TryAcquireError::Closed) => {
-                unreachable!("managed pool semaphore is never closed");
+            if let Some(idle_attempt) = found {
+                idle_attempt
+            } else {
+                match state.semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        state.active += 1;
+                        CheckoutAttempt::Acquired(permit)
+                    }
+                    Err(TryAcquireError::NoPermits) => {
+                        state.waiters += 1;
+                        CheckoutAttempt::Wait(state.notify.clone())
+                    }
+                    Err(TryAcquireError::Closed) => {
+                        unreachable!("managed pool semaphore is never closed");
+                    }
+                }
             }
-        }
+        };
+        drop(expired);
+        attempt
     }
 
     fn has_idle_or_permit(&self, key: &K) -> bool {
@@ -549,12 +540,6 @@ where
             .expect("managed pool lease resource already consumed")
     }
 
-    pub(crate) fn resource_mut(&mut self) -> &mut T {
-        self.resource
-            .as_mut()
-            .expect("managed pool lease resource already consumed")
-    }
-
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -565,23 +550,27 @@ where
     K: Eq + Hash,
 {
     fn drop(&mut self) {
-        let had_resource = self.resource.take().is_some();
-        let had_permit = self.permit.take().is_some();
-        if !had_resource && !had_permit {
+        let resource = self.resource.take();
+        let permit = self.permit.take();
+        if resource.is_none() && permit.is_none() {
             return;
         }
+        drop(permit);
 
-        let mut inner = self.inner.lock();
-        let remove_key = if let Some(state) = inner.get_mut(&self.key) {
-            state.active = state.active.saturating_sub(1);
-            state.notify.notify_one();
-            state.active == 0 && state.idle.is_empty() && state.waiters == 0
-        } else {
-            false
-        };
-        if remove_key {
-            inner.remove(&self.key);
+        {
+            let mut inner = self.inner.lock();
+            let remove_key = if let Some(state) = inner.get_mut(&self.key) {
+                state.active = state.active.saturating_sub(1);
+                state.notify.notify_one();
+                state.active == 0 && state.idle.is_empty() && state.waiters == 0
+            } else {
+                false
+            };
+            if remove_key {
+                inner.remove(&self.key);
+            }
         }
+        drop(resource);
     }
 }
 
@@ -607,19 +596,6 @@ mod tests {
         assert_eq!(
             manager.current_generation().await,
             Some(second.generation())
-        );
-        assert_eq!(
-            manager
-                .checkout_generation(second.generation())
-                .await
-                .map(|lease| *lease.resource()),
-            Some(2)
-        );
-        assert!(
-            manager
-                .checkout_generation(first.generation())
-                .await
-                .is_none()
         );
         assert_eq!(*second.resource(), 2);
     }
@@ -781,41 +757,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_pool_discards_idle_entries_by_predicate() {
-        let manager = ManagedPool::new(2, Duration::from_secs(60));
-        let keep = manager
+    async fn managed_pool_evicts_expired_idle_entries_on_checkout() {
+        let manager = ManagedPool::new(1, Duration::from_millis(20));
+        let first = manager
             .checkout_or_create_with("a", || async { Ok::<_, ()>(10usize) })
             .await
             .unwrap();
-        let discard = manager
-            .checkout_or_create_with("b", || async { Ok::<_, ()>(20usize) })
+        manager.return_healthy(first);
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let second = manager
+            .checkout_or_create_with("a", || async { Ok::<_, ()>(20usize) })
             .await
             .unwrap();
-        manager.return_healthy(keep);
-        manager.return_healthy(discard);
-
-        assert_eq!(manager.total_entries(), 2);
-        assert_eq!(manager.discard_idle_where(|value| *value == 20), 1);
-        assert_eq!(manager.total_entries(), 1);
-
-        let snapshot = manager.status_snapshot_with(|key| key.to_string());
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].key, "a");
+        assert_eq!(*second.resource(), 20);
     }
 
-    #[test]
-    fn retry_decision_tracks_started_boundary() {
-        assert_eq!(
-            ConnectionStage::Connect.retry_decision(),
-            RetryDecision::Retry
+    #[tokio::test]
+    async fn managed_pool_waiters_do_not_deadlock_on_concurrent_prune_and_discard() {
+        let manager = Arc::new(ManagedPool::new(2, Duration::from_secs(60)));
+        let lease1 = manager
+            .checkout_or_create_with("a", || async { Ok::<_, ()>(1usize) })
+            .await
+            .unwrap();
+        let lease2 = manager
+            .checkout_or_create_with("a", || async { Ok::<_, ()>(2usize) })
+            .await
+            .unwrap();
+
+        let mut waiters = Vec::new();
+        for i in 0..4usize {
+            let m = manager.clone();
+            waiters.push(tokio::spawn(async move {
+                let lease = m
+                    .checkout_or_create_with("a", || async move { Ok::<_, ()>(100 + i) })
+                    .await
+                    .unwrap();
+                m.return_healthy(lease);
+            }));
+        }
+
+        tokio::task::yield_now().await;
+        // Release both active permits concurrently; enabled Notify registrations
+        // must wake waiters without lost-wakeup deadlocks.
+        manager.discard(lease1);
+        manager.discard(lease2);
+
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter must not deadlock")
+                .expect("waiter must not panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn singleton_prune_idle_with_removes_dead_entry_before_max_idle() {
+        let manager = ManagedSingleton::new();
+        let lease = manager
+            .checkout_or_insert_with(|| async { Ok::<_, ()>(false) })
+            .await
+            .unwrap();
+        drop(lease);
+
+        assert!(
+            manager
+                .prune_idle_with(Duration::from_secs(3600), |alive| *alive)
+                .await
         );
-        assert_eq!(
-            ConnectionStage::Prepare.retry_decision(),
-            RetryDecision::Retry
-        );
-        assert_eq!(
-            ConnectionStage::Started.retry_decision(),
-            RetryDecision::DoNotRetry
-        );
+        assert_eq!(manager.current_generation().await, None);
     }
 }

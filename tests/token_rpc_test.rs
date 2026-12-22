@@ -228,7 +228,7 @@ async fn bootstrap_authorize_rejects_malformed_pubkey() -> Result<()> {
         .await
         .expect_err("expected invalid_argument");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert!(ak_path.exists() == false);
+    assert!(!ak_path.exists());
     Ok(())
 }
 

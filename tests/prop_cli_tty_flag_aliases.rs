@@ -9,7 +9,7 @@
 use clap::Parser;
 use proptest::prelude::*;
 
-use xho::cli::{ArunCli, ArunCommand};
+use xho::cli::{XhoCli, XhoCommand};
 
 // ---------------------------------------------------------------------------
 // Proptest strategies
@@ -67,18 +67,18 @@ proptest! {
         short_args.extend(cmd.clone());
 
         // Parse both
-        let long_cli = ArunCli::try_parse_from(&long_args);
+        let long_cli = XhoCli::try_parse_from(&long_args);
         prop_assert!(
             long_cli.is_ok(),
-            "ArunCli::try_parse_from failed for --tty args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for --tty args {:?}: {:?}",
             long_args,
             long_cli.err()
         );
 
-        let short_cli = ArunCli::try_parse_from(&short_args);
+        let short_cli = XhoCli::try_parse_from(&short_args);
         prop_assert!(
             short_cli.is_ok(),
-            "ArunCli::try_parse_from failed for -t args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for -t args {:?}: {:?}",
             short_args,
             short_cli.err()
         );
@@ -89,8 +89,8 @@ proptest! {
         // Extract Exec variants and compare tty field
         match (&long_cli.command, &short_cli.command) {
             (
-                ArunCommand::Exec { tty: long_tty, no_tty: long_no_tty, .. },
-                ArunCommand::Exec { tty: short_tty, no_tty: short_no_tty, .. },
+                XhoCommand::Exec { tty: long_tty, no_tty: long_no_tty, .. },
+                XhoCommand::Exec { tty: short_tty, no_tty: short_no_tty, .. },
             ) => {
                 prop_assert_eq!(
                     *long_tty, true,
@@ -145,18 +145,18 @@ proptest! {
         short_args.extend(cmd.clone());
 
         // Parse both
-        let long_cli = ArunCli::try_parse_from(&long_args);
+        let long_cli = XhoCli::try_parse_from(&long_args);
         prop_assert!(
             long_cli.is_ok(),
-            "ArunCli::try_parse_from failed for --stdin args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for --stdin args {:?}: {:?}",
             long_args,
             long_cli.err()
         );
 
-        let short_cli = ArunCli::try_parse_from(&short_args);
+        let short_cli = XhoCli::try_parse_from(&short_args);
         prop_assert!(
             short_cli.is_ok(),
-            "ArunCli::try_parse_from failed for -i args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for -i args {:?}: {:?}",
             short_args,
             short_cli.err()
         );
@@ -167,8 +167,8 @@ proptest! {
         // Extract Exec variants and compare stdin field
         match (&long_cli.command, &short_cli.command) {
             (
-                ArunCommand::Exec { stdin: long_stdin, no_stdin: long_no_stdin, .. },
-                ArunCommand::Exec { stdin: short_stdin, no_stdin: short_no_stdin, .. },
+                XhoCommand::Exec { stdin: long_stdin, no_stdin: long_no_stdin, .. },
+                XhoCommand::Exec { stdin: short_stdin, no_stdin: short_no_stdin, .. },
             ) => {
                 prop_assert_eq!(
                     *long_stdin, true,

@@ -3,9 +3,9 @@
 // Key design choices:
 //   - `stty raw -echo` gives a clean channel (no ONLCR/ICRNL mangling), so
 //     the base64 wire stream passes through verbatim.
-//   - Every command is wrapped in a UUID sentinel by `run_command_plain`, so
-//     completion is detected by a strict marker match — no prompt sniffing,
-//     no forgeable heredoc terminators.
+//   - Every command is wrapped in a UUID sentinel by `run_command_plain` /
+//     `run_command_raw`, so completion is detected by a strict marker match —
+//     no prompt sniffing, no forgeable heredoc terminators.
 //   - ALL payloads travel as base64 (76-col MIME lines): bastion content
 //     inspectors have been observed to wedge on structured byte sequences
 //     (e.g. long periodic runs) in raw binary, while a safe-alphabet,
@@ -17,22 +17,37 @@
 //     remote receiver `head -c <wire_len> | base64 -d > tmp` — `head` bounds
 //     the read (raw mode has no EOF) and its exit closes the pipe so
 //     `base64 -d` finishes and the end sentinel fires.
-//   - Remote dependencies: only coreutils/busybox `base64`, `head`, `tail`.
-//   - mode/mtime are preserved via `chmod`/`touch` after transfer.
+//   - Remote commands (`stat`, `touch`, `find`, `sha256sum`) degrade portably
+//     across GNU Linux, macOS/BSD, and BusyBox targets, and fail fast with an
+//     Unsupported error when the remote shell is Windows `cmd.exe`/PowerShell.
 //   - A `RawGuard` ensures that if anything fails while in raw mode, the shell
 //     is cleaned up (Ctrl-C + force-close) and never returned to the cache.
 //
 // `run` consumes the shell and returns it on success only when it is verified
 // reusable (`stty sane` round-trip included); on error the shell is dropped.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use crate::daemon::jumpserver_engine::PtyShell;
 use crate::daemon::session::b64;
+use crate::filepath::NormalizedPath;
 use crate::types::{CopyDirection, CopyFrame, CopySpec};
+
+/// Per-read timeout used while actively transferring data over shell copy so
+/// relay wedges surface promptly without affecting long-running `exec`.
+const SHELL_COPY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+const WINDOWS_UNSUPPORTED_MSG: &str =
+    "shell copy is not supported on Windows targets (use direct SFTP instead)";
 
 /// True when an error looks like a relay wedge: the PTY went silent (channel
 /// still open) or died mid-operation. Such failures are worth retrying on a
@@ -43,13 +58,64 @@ pub(crate) fn is_stall_class(error: &anyhow::Error) -> bool {
         || message.contains("shell closed unexpectedly")
 }
 
+/// True when shell copy failed because the remote target is not a POSIX shell
+/// (e.g. a Windows `cmd.exe` or PowerShell target reached via bastion).
+pub(crate) fn is_unsupported_error(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("shell copy is not supported on Windows")
+}
+
+/// Detect Windows `cmd.exe` or PowerShell error text in remote probe output.
+fn looks_like_windows_shell_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("is not recognized as an internal or external command")
+        || lower.contains("not recognized as the name of a cmdlet")
+        || lower.contains("is not recognized as a name of a cmdlet")
+        || lower.contains("commandnotfoundexception")
+}
+
+/// Guard that aborts a spawned background task on drop unless explicitly disarmed.
+struct AbortOnDrop {
+    handle: Option<AbortHandle>,
+}
+
+impl AbortOnDrop {
+    fn new(handle: AbortHandle) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Run a shell-based copy over a navigated PTY shell. Consumes the shell;
 /// returns it only when the transfer completed and the shell was restored to
 /// a verified-clean state (safe to return to the session cache).
-pub(crate) async fn run(shell: PtyShell, spec: &mut CopySpec) -> Result<PtyShell> {
-    match spec.direction {
+pub(crate) async fn run(mut shell: PtyShell, spec: &mut CopySpec) -> Result<PtyShell> {
+    let saved_timeout = shell.read_timeout();
+    shell.set_read_timeout(SHELL_COPY_READ_TIMEOUT);
+    let result = match spec.direction {
         CopyDirection::Upload => upload(shell, spec).await,
         CopyDirection::Download => download(shell, spec).await,
+    };
+    match result {
+        Ok(mut shell) => {
+            shell.set_read_timeout(saved_timeout);
+            Ok(shell)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -78,15 +144,21 @@ struct RawGuard {
 
 impl RawGuard {
     /// Enter raw mode: `stty raw -echo` (disables echo + line processing).
-    /// PS1 is NOT cleared — instead, data commands use a "begin marker" to
-    /// discard any prompt/noise before the real output. Verified via
-    /// run_command_plain sentinel (runs in cooked mode before the switch).
+    /// Must run directly in the current shell (not a subshell) so the PTY line
+    /// discipline change persists for subsequent commands.
     async fn enter(shell: &mut PtyShell) -> Result<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let code = shell.run_command_plain("stty raw -echo", &tx).await?;
+        let code = shell.run_command_in_shell("stty raw -echo", &tx).await?;
         drop(tx);
-        while rx.recv().await.is_some() {}
+        let mut output = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            output.extend_from_slice(&chunk);
+        }
         if code != 0 {
+            let text = String::from_utf8_lossy(&output);
+            if looks_like_windows_shell_error(&text) {
+                bail!("{WINDOWS_UNSUPPORTED_MSG}");
+            }
             bail!("stty raw -echo failed (exit code {code})");
         }
         Ok(Self {
@@ -123,6 +195,62 @@ impl RawGuard {
 }
 
 // ---------------------------------------------------------------------------
+// Portable POSIX command builders
+// ---------------------------------------------------------------------------
+
+/// Portable POSIX stat command printing `<octal_mode> <mtime_epoch> <size>`.
+/// Supports GNU coreutils, macOS/BSD `stat -f`, and minimal BusyBox fallback.
+fn portable_stat_command(quoted_path: &str) -> String {
+    format!(
+        "[ -e {quoted_path} ] || exit 1; \
+         stat -c '%a %Y %s' {quoted_path} 2>/dev/null \
+         || stat -f '%Lp %m %z' {quoted_path} 2>/dev/null \
+         || (wc -c < {quoted_path} | awk '{{print \"644 0 \" $1}}')"
+    )
+}
+
+/// Portable mtime update supporting GNU/BusyBox `touch -d @<epoch>` and
+/// macOS/BSD `touch -t "$(date -r <epoch> ...)"`.
+fn portable_touch_command(mtime: i64, quoted_path: &str) -> String {
+    format!(
+        "touch -d @{mtime} {quoted_path} 2>/dev/null \
+         || touch -t \"$(date -r {mtime} '+%Y%m%d%H%M.%S' 2>/dev/null)\" {quoted_path} 2>/dev/null \
+         || true"
+    )
+}
+
+/// Portable size + SHA-256 command supporting GNU Linux, macOS/BSD, and BusyBox.
+fn portable_probe_partial_command(quoted_path: &str) -> String {
+    format!(
+        "[ -f {quoted_path} ] \
+         && (stat -c %s {quoted_path} 2>/dev/null \
+             || stat -f %z {quoted_path} 2>/dev/null \
+             || wc -c < {quoted_path} | tr -d ' ') \
+         && (sha256sum {quoted_path} 2>/dev/null \
+             || shasum -a 256 {quoted_path} 2>/dev/null \
+             || openssl dgst -sha256 -r {quoted_path} 2>/dev/null)"
+    )
+}
+
+/// Portable recursive tree listing fallback when GNU `find -printf` is
+/// unavailable (macOS/BSD/BusyBox). Emits the exact same 6 tab-separated
+/// columns (`type\tmode\tmtime\tsize\tpath\tlink_target`).
+fn portable_find_fallback_command(quoted_path: &str) -> String {
+    format!(
+        "find {quoted_path} | while IFS= read -r p; do \
+         if [ -L \"$p\" ]; then t=l; tgt=$(readlink \"$p\" 2>/dev/null || true); \
+         elif [ -d \"$p\" ]; then t=d; tgt=''; \
+         else t=f; tgt=''; fi; \
+         meta=$(stat -f '%Lp %m %z' \"$p\" 2>/dev/null \
+                || stat -c '%a %Y %s' \"$p\" 2>/dev/null \
+                || echo '644 0 0'); \
+         set -- $meta; \
+         printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$t\" \"$1\" \"$2\" \"$3\" \"$p\" \"$tgt\"; \
+         done"
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Upload
 // ---------------------------------------------------------------------------
 
@@ -140,7 +268,11 @@ pub(crate) async fn resolve_upload_dest(shell: &mut PtyShell, spec: &mut CopySpe
         &format!("test -d {} && echo XHO_DIR", shell_quote(&spec.remote_path)),
     )
     .await?;
-    if String::from_utf8_lossy(&out).contains("XHO_DIR") {
+    let text = String::from_utf8_lossy(&out);
+    if looks_like_windows_shell_error(&text) {
+        bail!("{WINDOWS_UNSUPPORTED_MSG}");
+    }
+    if text.contains("XHO_DIR") {
         let name = spec
             .source_name
             .trim_end_matches('/')
@@ -187,6 +319,16 @@ async fn upload(shell: PtyShell, spec: &mut CopySpec) -> Result<PtyShell> {
     }
 }
 
+async fn ensure_remote_parent_dir(shell: &mut PtyShell, dest: &str) -> Result<()> {
+    if let Some(parent) = NormalizedPath::from_str(dest).parent() {
+        let parent_str = parent.to_string_normalized();
+        if !parent_str.is_empty() && parent_str != "/" && !parent.is_drive_root() {
+            run_shell_command_raw(shell, &format!("mkdir -p {}", shell_quote(&parent_str))).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The upload loop drives the frame stream: for each file it starts the
 /// length-bounded remote receiver and concurrently feeds base64-encoded
 /// FileData chunks, detecting completion via the UUID sentinel.
@@ -207,6 +349,7 @@ async fn upload_loop(
                 start_offset,
             } => {
                 let dest = resolve_upload_path(remote_root, &relative_path, recursive);
+                ensure_remote_parent_dir(shell, &dest).await?;
                 // Resume offset comes from the frame itself: the client
                 // verified the remote partial against its source prefix
                 // (resume_ack handshake) and streams only the remaining
@@ -241,6 +384,7 @@ async fn upload_loop(
                 target,
             } => {
                 let link_path = resolve_upload_path(remote_root, &relative_path, recursive);
+                ensure_remote_parent_dir(shell, &link_path).await?;
                 run_shell_command_raw(
                     shell,
                     &format!(
@@ -346,12 +490,16 @@ async fn upload_single_file_streaming(
             }
         }
     });
+    // Ensure early error returns from `upload_binary` abort the feeder task
+    // instead of leaving it detached.
+    let mut feeder_guard = AbortOnDrop::new(feeder_task.abort_handle());
 
     // Drive the three-phase upload: wait ready → feed data → wait end.
     let code = shell
         .upload_binary(&cmd, &ready_marker_bytes, &end_marker_bytes, data_rx)
         .await?;
 
+    feeder_guard.disarm();
     let (rx, total_sent, wire_sent) = feeder_task
         .await
         .map_err(|e| anyhow!("feeder task panicked: {e}"))
@@ -391,17 +539,14 @@ async fn finalize_upload(
     // The mode from CopyFrame::BeginFile includes the file-type bits (e.g.
     // 0o100755 for a regular executable), which chmod rejects.
     let perm = mode & 0o7777;
+    let quoted_tmp = shell_quote(tmp);
     if perm != 0 {
-        run_shell_command_raw(shell, &format!("chmod {:o} {}", perm, shell_quote(tmp))).await?;
+        run_shell_command_raw(shell, &format!("chmod {:o} {}", perm, quoted_tmp)).await?;
     }
     if mtime != 0 {
-        run_shell_command_raw(shell, &format!("touch -d @{} {}", mtime, shell_quote(tmp))).await?;
+        run_shell_command_raw(shell, &portable_touch_command(mtime, &quoted_tmp)).await?;
     }
-    run_shell_command_raw(
-        shell,
-        &format!("mv {} {}", shell_quote(tmp), shell_quote(dest)),
-    )
-    .await?;
+    run_shell_command_raw(shell, &format!("mv {} {}", quoted_tmp, shell_quote(dest))).await?;
     Ok(())
 }
 
@@ -416,29 +561,27 @@ async fn finalize_upload(
 /// the remote file has not changed.
 #[derive(Default)]
 struct ResumeLedger {
-    entries: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, crate::types::ResumeEntry>>,
-    >,
+    entries: Arc<Mutex<HashMap<String, crate::types::ResumeEntry>>>,
 }
 
 impl ResumeLedger {
     fn from(entries: &[crate::types::ResumeEntry]) -> Self {
-        let map: std::collections::HashMap<String, crate::types::ResumeEntry> = entries
+        let map: HashMap<String, crate::types::ResumeEntry> = entries
             .iter()
             .cloned()
             .map(|e| (e.relative_path.clone(), e))
             .collect();
         Self {
-            entries: std::sync::Arc::new(std::sync::Mutex::new(map)),
+            entries: Arc::new(Mutex::new(map)),
         }
     }
 
     fn hint(&self, name: &str) -> Option<crate::types::ResumeEntry> {
-        self.entries.lock().unwrap().get(name).cloned()
+        self.entries.lock().get(name).cloned()
     }
 
     fn update(&self, name: &str, offset: u64, size: u64, mtime: i64) {
-        self.entries.lock().unwrap().insert(
+        self.entries.lock().insert(
             name.to_string(),
             crate::types::ResumeEntry {
                 relative_path: name.to_string(),
@@ -451,7 +594,7 @@ impl ResumeLedger {
     }
 
     fn into_entries(self) -> Vec<crate::types::ResumeEntry> {
-        let mut entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        let mut entries: Vec<_> = self.entries.lock().values().cloned().collect();
         entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         entries
     }
@@ -471,17 +614,31 @@ async fn download(shell: PtyShell, spec: &mut CopySpec) -> Result<PtyShell> {
     let ledger = ResumeLedger::from(&spec.resume);
     let result = async {
         tracing::info!(encoding = "base64", remote_path = %spec.remote_path, "shell copy starting");
-        // Determine if the remote path is a file or directory.
+        let quoted = shell_quote(&spec.remote_path);
+        // Determine whether the remote path exists and is a file or directory.
         let kind_output = run_and_capture(
             &mut shell,
             &format!(
-                "test -d {} && echo XHO_DIR || echo XHO_FILE",
-                shell_quote(&spec.remote_path)
+                "if [ -d {quoted} ]; then echo XHO_DIR; \
+                 elif [ -e {quoted} ] || [ -L {quoted} ]; then echo XHO_FILE; \
+                 else echo XHO_MISSING; fi"
             ),
         )
         .await?;
         let kind_str = String::from_utf8_lossy(&kind_output);
+        if looks_like_windows_shell_error(&kind_str) {
+            bail!("{WINDOWS_UNSUPPORTED_MSG}");
+        }
+        if kind_str.contains("XHO_MISSING") {
+            bail!("remote path not found: {}", spec.remote_path);
+        }
         let is_dir = kind_str.contains("XHO_DIR");
+        if !is_dir && !kind_str.contains("XHO_FILE") {
+            bail!(
+                "failed to inspect remote path {}: unexpected probe output",
+                spec.remote_path
+            );
+        }
 
         // Enter raw mode for the actual data transfer.
         let mut guard = RawGuard::enter(&mut shell).await?;
@@ -544,27 +701,36 @@ async fn download_single_file(
     tx: &mpsc::Sender<CopyFrame>,
     ledger: &ResumeLedger,
 ) -> Result<()> {
-    // Get mode/mtime/size via stat. We're in raw mode, so use run_and_capture_raw
-    // (skips drain_echo_line which would eat the output in raw mode).
-    let stat_output = run_and_capture_raw(
-        shell,
-        &format!(
-            "stat -c '%a %Y %s' {} 2>/dev/null",
-            shell_quote(remote_path)
-        ),
-    )
-    .await?;
+    // Get mode/mtime/size via portable stat. We're in raw mode, so use
+    // run_and_capture_raw_status and check exit code so missing/unreadable
+    // files never silently become 0-byte downloads.
+    let (stat_code, stat_output) =
+        run_and_capture_raw_status(shell, &portable_stat_command(&shell_quote(remote_path)))
+            .await?;
+    if stat_code != 0 {
+        bail!(
+            "failed to stat remote file {} (exit code {stat_code})",
+            remote_path
+        );
+    }
     let stat_str = String::from_utf8_lossy(&stat_output);
     let parts: Vec<&str> = stat_str.split_whitespace().collect();
-    let (mode, mtime, size) = if parts.len() >= 3 {
-        (
-            u32::from_str_radix(parts[0], 8).unwrap_or(0),
-            parts[1].parse::<i64>().unwrap_or(0),
-            parts[2].parse::<u64>().unwrap_or(0),
+    if parts.len() < 3 {
+        bail!(
+            "failed to parse remote stat output for {}: {:?}",
+            remote_path,
+            stat_str.trim()
+        );
+    }
+    let mode = u32::from_str_radix(parts[0], 8).unwrap_or(0o644);
+    let mtime = parts[1].parse::<i64>().unwrap_or(0);
+    let size = parts[2].parse::<u64>().map_err(|_| {
+        anyhow!(
+            "invalid remote file size for {}: {:?}",
+            remote_path,
+            parts[2]
         )
-    } else {
-        (0o644, 0, 0)
-    };
+    })?;
 
     let name = Path::new(remote_path)
         .file_name()
@@ -593,9 +759,9 @@ async fn download_single_file(
     .await
     .map_err(|_| anyhow!("download copy frame stream closed"))?;
 
-    let progress = std::sync::Arc::new(std::sync::Mutex::new(start));
+    let progress = Arc::new(AtomicU64::new(start));
     let code = stream_remote_file(shell, remote_path, size, start, tx, &progress).await;
-    let forwarded = *progress.lock().unwrap();
+    let forwarded = progress.load(Ordering::Relaxed);
     ledger.update(&name, forwarded.min(size), size, mtime);
 
     let code = code?;
@@ -619,23 +785,22 @@ async fn stream_remote_file(
     size: u64,
     skip: u64,
     tx: &mpsc::Sender<CopyFrame>,
-    progress: &std::sync::Arc<std::sync::Mutex<u64>>,
+    progress: &Arc<AtomicU64>,
 ) -> Result<i32> {
     let (ptx, mut prx) = mpsc::unbounded_channel::<Vec<u8>>();
     let forward_tx = tx.clone();
     let forward_progress = progress.clone();
     let forwarder = tokio::spawn(async move {
         while let Some(chunk) = prx.recv().await {
+            let chunk_len = chunk.len() as u64;
             if forward_tx
-                .send(CopyFrame::FileData {
-                    data: chunk.clone(),
-                })
+                .send(CopyFrame::FileData { data: chunk })
                 .await
                 .is_err()
             {
                 break;
             }
-            *forward_progress.lock().unwrap() += chunk.len() as u64;
+            forward_progress.fetch_add(chunk_len, Ordering::Relaxed);
         }
     });
 
@@ -657,17 +822,25 @@ async fn download_recursive(
     tx: &mpsc::Sender<CopyFrame>,
     ledger: &ResumeLedger,
 ) -> Result<()> {
-    // List the tree: type, mode, mtime, size, relative-path.
-    //   f = regular file, d = directory, l = symlink (target in extra field)
-    // find -printf '%y\t%m\t%T@\t%s\t%p\n' and for symlinks '%y\t%m\t%T@\t%s\t%p\t%l\n'
-    let listing = run_and_capture_raw(
+    // Prefer GNU `find -printf` (single process); fall back to portable POSIX
+    // `find | while read` on macOS/BSD/BusyBox where `-printf` is unsupported.
+    let quoted = shell_quote(remote_path);
+    let (code, mut listing) = run_and_capture_raw_status(
         shell,
-        &format!(
-            "find {} -printf '%y\\t%m\\t%T@\\t%s\\t%p\\t%l\\n' 2>/dev/null",
-            shell_quote(remote_path)
-        ),
+        &format!("find {quoted} -printf '%y\\t%m\\t%T@\\t%s\\t%p\\t%l\\n' 2>/dev/null"),
     )
     .await?;
+    if code != 0 {
+        let (fb_code, fb_listing) =
+            run_and_capture_raw_status(shell, &portable_find_fallback_command(&quoted)).await?;
+        if fb_code != 0 {
+            bail!(
+                "failed to list remote directory {} (exit code {fb_code})",
+                remote_path
+            );
+        }
+        listing = fb_listing;
+    }
     let listing_str = String::from_utf8_lossy(&listing);
 
     let base = Path::new(remote_path);
@@ -742,9 +915,9 @@ async fn download_recursive(
                 .await
                 .map_err(|_| anyhow!("download copy frame stream closed"))?;
 
-                let progress = std::sync::Arc::new(std::sync::Mutex::new(start));
+                let progress = Arc::new(AtomicU64::new(start));
                 let code = stream_remote_file(shell, full_path, size, start, tx, &progress).await;
-                let forwarded = *progress.lock().unwrap();
+                let forwarded = progress.load(Ordering::Relaxed);
                 ledger.update(&relative, forwarded.min(size), size, mtime);
                 let code = code?;
                 if code != 0 {
@@ -788,17 +961,16 @@ async fn run_and_capture(shell: &mut PtyShell, command: &str) -> Result<Vec<u8>>
     Ok(output)
 }
 
-/// Run a command in raw mode and collect all stdout into a Vec. Used for stat
-/// and find listing during raw-mode download sessions.
-async fn run_and_capture_raw(shell: &mut PtyShell, command: &str) -> Result<Vec<u8>> {
+/// Run a command in raw mode and return `(exit_code, stdout)`.
+async fn run_and_capture_raw_status(shell: &mut PtyShell, command: &str) -> Result<(i32, Vec<u8>)> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    shell.run_command_raw(command, &tx).await?;
+    let code = shell.run_command_raw(command, &tx).await?;
     drop(tx);
     let mut output = Vec::new();
     while let Some(chunk) = rx.recv().await {
         output.extend_from_slice(&chunk);
     }
-    Ok(output)
+    Ok((code, output))
 }
 
 // ---------------------------------------------------------------------------
@@ -807,20 +979,18 @@ async fn run_and_capture_raw(shell: &mut PtyShell, command: &str) -> Result<Vec<
 
 /// Probe a remote upload partial `<dest>.xho_tmp`: returns `(size,
 /// sha256-of-the-whole-partial)` when it exists. The hash is computed on the
-/// remote host (`sha256sum`) — no partial bytes cross the link. Cooked-mode
-/// commands, safe to run on a cached shell.
+/// remote host (`sha256sum` / `shasum -a 256` / `openssl dgst -sha256`) — no
+/// partial bytes cross the link. Cooked-mode commands, safe to run on a cached
+/// shell.
 pub(crate) async fn probe_upload_partial(
     shell: &mut PtyShell,
     dest: &str,
 ) -> Option<(u64, String)> {
     let tmp = format!("{}.xho_tmp", dest);
     let quoted = shell_quote(&tmp);
-    let output = run_and_capture(
-        shell,
-        &format!("stat -c %s {quoted} 2>/dev/null && sha256sum {quoted} 2>/dev/null"),
-    )
-    .await
-    .ok()?;
+    let output = run_and_capture(shell, &portable_probe_partial_command(&quoted))
+        .await
+        .ok()?;
     let text = String::from_utf8_lossy(&output);
     let mut fields = text.split_whitespace();
     let size = fields.next()?.parse::<u64>().ok()?;
@@ -847,13 +1017,13 @@ pub(crate) async fn probe_upload_resume(
         let mut effective = entry.clone();
         effective.offset = 0;
         effective.partial_sha256 = String::new();
-        if !spec.recursive {
-            if let Some((tmp_size, hash)) = probe_upload_partial(shell, &spec.remote_path).await {
-                if tmp_size > 0 && tmp_size <= entry.size {
-                    effective.offset = tmp_size;
-                    effective.partial_sha256 = hash;
-                }
-            }
+        if !spec.recursive
+            && let Some((tmp_size, hash)) = probe_upload_partial(shell, &spec.remote_path).await
+            && tmp_size > 0
+            && tmp_size <= entry.size
+        {
+            effective.offset = tmp_size;
+            effective.partial_sha256 = hash;
         }
         out.push(effective);
     }
@@ -870,7 +1040,7 @@ fn resolve_upload_path(remote_root: &str, relative_path: &str, recursive: bool) 
 /// Join a remote root and a relative path with a forward slash (jumpserver
 /// targets are always POSIX). Forwards to the unified filepath library.
 fn join_remote(root: &str, relative: &str) -> String {
-    crate::filepath::NormalizedPath::from_str(root)
+    NormalizedPath::from_str(root)
         .join(relative)
         .to_string_normalized()
 }
@@ -897,7 +1067,7 @@ fn shell_quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64_read_command;
+    use super::*;
 
     #[test]
     fn base64_read_command_shapes() {
@@ -910,5 +1080,35 @@ mod tests {
             base64_read_command("/tmp/a b.bin", 10),
             "tail -c +11 '/tmp/a b.bin' | base64 2>/dev/null"
         );
+    }
+
+    #[test]
+    fn detects_windows_shell_errors_for_fast_unsupported_failure() {
+        assert!(looks_like_windows_shell_error(
+            "'stty' is not recognized as an internal or external command,\r\noperable program or batch file."
+        ));
+        assert!(looks_like_windows_shell_error(
+            "stty : The term 'stty' is not recognized as the name of a cmdlet, function, script file, or operable program."
+        ));
+        assert!(!looks_like_windows_shell_error("stty: invalid argument"));
+        assert!(is_unsupported_error(&anyhow!("{WINDOWS_UNSUPPORTED_MSG}")));
+    }
+
+    #[test]
+    fn portable_commands_include_gnu_and_bsd_fallbacks() {
+        let q = shell_quote("/tmp/a b.bin");
+        let stat_cmd = portable_stat_command(&q);
+        assert!(stat_cmd.contains("stat -c '%a %Y %s'"));
+        assert!(stat_cmd.contains("stat -f '%Lp %m %z'"));
+        assert!(stat_cmd.contains("[ -e '/tmp/a b.bin' ]"));
+
+        let touch_cmd = portable_touch_command(1_700_000_000, &q);
+        assert!(touch_cmd.contains("touch -d @1700000000"));
+        assert!(touch_cmd.contains("date -r 1700000000"));
+
+        let probe_cmd = portable_probe_partial_command(&q);
+        assert!(probe_cmd.contains("sha256sum"));
+        assert!(probe_cmd.contains("shasum -a 256"));
+        assert!(probe_cmd.contains("openssl dgst -sha256 -r"));
     }
 }

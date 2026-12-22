@@ -19,6 +19,10 @@
 
 ## latest
 
+- 2026-12-22 [bug] Fixed the 100% CPU `russh` busy-spin, duplicate `cli_spawned` daemons, reverse-proxy 10s reconnect storms, and leaked `/dev/ptmx` file descriptors via `russh 0.66`, cancellable SSH handshakes, exclusive daemon/spawn locks, supervised shutdown/signals, and single-FD local PTY teardown.
+- 2026-12-22 [feat] Added end-to-end Windows OpenSSH target and native Windows host support (PowerShell/cmd shell dialects, `user@host:C:\...` and relative copy paths, ConPTY Job Objects, Windows no-echo/VT console handling, authenticated local TCP IPC, and owner-only SDDL file permissions).
+- 2026-12-22 [bug] Hardened CLI, config, and security paths: `xho host add/remove` now uses `toml_edit` without leaking `OPENAI_API_KEY`, `xho cp` fixes macOS `/tmp` downloads and upload confirmation deadlocks, `--output=json` NDJSON works across all subcommands, and config validation catches invalid zero durations and typos.
+- 2026-12-22 [refactor] Modularized the daemon, local session, and jumpserver internals, wired cross-platform CI tests with `-D warnings`, and removed all global clippy suppressions.
 - 2026-12-08 [bug] Fixed spurious `bash: cannot set terminal process group` warnings and multi-layer shell wrapping in `xho exec` (with `ssh.tty` defaulting to `false`), moved proxy oversight review before remote execution, and fixed session, pool, and hot-reload reliability issues.
 - 2026-12-08 [bug] Inventory targets now get a working host-key trust flow under the new `[ssh] host_key_policy` (default `ask`: confirm the fingerprint once, then it is recorded), and refusals exit 126 with the exact trust command instead of a retriable transport error.
 - 2026-12-08 [feat] `xho host trust <target>` inspects or records a target's SSH host key (`--fingerprint` to pin, `--replace` after a verified key change), working through gateways and reverse proxies.

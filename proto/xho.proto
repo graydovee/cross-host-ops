@@ -76,7 +76,10 @@ message SessionExtendedData { bytes data = 1; }
 message SessionExitStatus { int32 code = 1; }
 message SessionExitSignal { string signal = 1; }
 message SessionEofIndication {}
-message SessionError { string message = 1; }
+message SessionError {
+  string message = 1;
+  ErrorKind kind = 2;
+}
 
 
 message ExecuteRequest {
@@ -252,8 +255,13 @@ message CopyResponse {
     // know remote partial state itself); downloads self-describe via
     // CopyBeginFile.start_offset instead.
     CopyResumeAck resume_ack = 8;
+    // Emitted after review, confirmation, and host-key trust checks succeed,
+    // signaling the client that it may begin streaming upload frames.
+    CopyStarted started = 9;
   }
 }
+
+message CopyStarted {}
 
 // Per-file effective resume decision: `offset` is where the client's frame
 // stream should start (0 = fresh transfer, remote partial discarded).
@@ -316,7 +324,9 @@ message InfoResponse {
 
 message StatusRequest {}
 
-message ServerListRequest {}
+message ServerListRequest {
+  bool refresh = 1;
+}
 
 message ShutdownRequest {}
 
@@ -342,6 +352,10 @@ message StatusResponse {
   string reverse_proxy_client_status = 21;
   bool proxy_listening = 22;
   string proxy_addr = 23;
+  uint32 pid = 24;
+  string version = 25;
+  string started_at = 26;
+  string config_path = 27;
 }
 
 message ReverseProxyNodeStatus {

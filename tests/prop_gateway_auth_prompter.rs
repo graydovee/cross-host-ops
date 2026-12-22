@@ -236,7 +236,7 @@ proptest! {
         let gateways = build_gateways(
             config,
             "/tmp/nonexistent_server.toml",
-            &[gateway.clone()],
+            std::slice::from_ref(&gateway),
             auth_prompter,
         );
 

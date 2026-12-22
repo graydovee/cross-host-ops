@@ -178,8 +178,9 @@ impl Oversight {
         self.reviewer.review(&config.review, config, op).await
     }
 
-    /// Initialize the audit sink from config. Must be called once at startup.
-    pub fn init_audit(&self, config: &AppConfig) -> Result<()> {
+    /// Initialize the audit sink from config and return an owned guard that
+    /// flushes buffered audit records on drop. Must be called once at startup.
+    pub fn init_audit(&self, config: &AppConfig) -> Result<audit::AuditGuard> {
         audit::init_audit(&config.audit)
     }
 

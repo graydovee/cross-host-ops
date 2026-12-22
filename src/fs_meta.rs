@@ -14,6 +14,7 @@
 
 use std::fs::Metadata;
 use std::path::Path;
+#[cfg(not(unix))]
 use std::time::SystemTime;
 
 #[cfg(unix)]
@@ -76,30 +77,92 @@ pub fn apply_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// Remove an existing file or symlink (including Windows directory symlinks).
+pub fn remove_existing_link_or_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                // On Windows, a directory symlink must be removed via `remove_dir`.
+                if meta.is_dir() {
+                    return std::fs::remove_dir(path);
+                }
+            }
+            let _ = meta;
+            std::fs::remove_file(path)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Create a symbolic link `target` at `link`, using the platform's native call.
 ///
-/// On Windows, file symlinks require the SeCreateSymbolicLink privilege (or
-/// Developer Mode); on failure we return the underlying error so the caller can
-/// log/skip. Directory symlinks use `symlink_dir`.
+/// On Windows, inspects whether `target` resolves to an existing directory
+/// before choosing `symlink_dir` vs `symlink_file` (avoiding creating broken
+/// file-typed symlinks to directories), and surfaces a clear Developer Mode
+/// hint on `ERROR_PRIVILEGE_NOT_HELD` (1314).
 pub fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    create_symlink_with_hint(target, link, None)
+}
+
+/// Create a symbolic link with an optional explicit directory-target hint.
+pub fn create_symlink_with_hint(
+    target: &Path,
+    link: &Path,
+    is_dir_hint: Option<bool>,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     {
+        let _ = is_dir_hint;
         std::os::unix::fs::symlink(target, link)
     }
     #[cfg(windows)]
     {
-        // Pick file vs directory symlink based on the *link*'s intended type is
-        // not knowable in general; the copy path resolves this by inspecting the
-        // source metadata before calling. For files we use symlink_file.
-        std::os::windows::fs::symlink_file(target, link)
-            .or_else(|_| std::os::windows::fs::symlink_dir(target, link))
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let target_is_dir = is_dir_hint.unwrap_or_else(|| resolve_target_is_dir(target, link));
+        let res = if target_is_dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        res.map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "failed to create symlink {} -> {} (ERROR_PRIVILEGE_NOT_HELD): \
+                         enable Windows Developer Mode or grant SeCreateSymbolicLinkPrivilege",
+                        link.display(),
+                        target.display()
+                    ),
+                )
+            } else {
+                err
+            }
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target, link);
+        let _ = (target, link, is_dir_hint);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "symlinks are not supported on this platform",
         ))
     }
+}
+
+#[cfg(windows)]
+fn resolve_target_is_dir(target: &Path, link: &Path) -> bool {
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else if let Some(parent) = link.parent() {
+        parent.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    std::fs::metadata(&resolved)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
 }

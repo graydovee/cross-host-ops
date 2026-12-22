@@ -10,17 +10,18 @@
 // consume the shell (raw passthrough closes the channel) and are not cached.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info};
+use zeroize::Zeroizing;
 
-use crate::config::{AppConfig, JumpserverGatewayConfig, MfaConfig, load_server_config};
+use crate::config::{AppConfig, JumpserverGatewayConfig, MfaConfig};
 use crate::daemon::connection_manager::{
     ConnectionStatusSnapshot, ManagedSingleton, SingletonLease,
 };
@@ -33,18 +34,45 @@ use crate::daemon::resolver::derive_target_ip;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::jumpserver::JumpserverSession;
 use crate::daemon::session::shell_copy;
-use crate::daemon::shell::resolve_shell;
+use crate::daemon::ssh_transport::{
+    SshConnectOptions, SshConnection, authenticate_publickey_timeout, connect_ssh,
+    open_session_channel_timeout,
+};
 
 use super::auth::{
-    AuthPrompt, AuthPrompter, ClientHandler, EndpointTrustRequest, HostKeyRejection,
-    authenticate_with_key, connect_handle_with_known_hosts, trust_endpoint,
+    AuthPrompt, AuthPrompter, EndpointTrustRequest, HostKeyRejection, trust_endpoint,
 };
 use super::{
-    Capabilities, ErrorKind, Gateway, GatewayError, GatewayKind, is_resolution_error,
-    is_transport_error,
+    Capabilities, ErrorKind, Gateway, GatewayError, GatewayKind, classify_trust_endpoint_error,
+    is_resolution_error, is_transport_error,
 };
 
-type JumpserverTransport = AsyncMutex<JumpserverTransportState>;
+type JumpserverTransport = JumpserverTransportState;
+
+/// Hard upper bound on menu-navigation read chunks so a looping/noisy bastion
+/// cannot spin `navigate_to_asset` indefinitely.
+const MAX_NAVIGATION_ITERATIONS: usize = 512;
+/// Default fallback read timeout for long-running user commands once a shell
+/// has been navigated to the asset prompt.
+const DEFAULT_COMMAND_READ_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// RAII counter tracking active in-flight jumpserver sessions for `pool_status`.
+struct ActiveSessionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveSessionGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Session cache — reuse navigated PTY shells across operations
@@ -116,8 +144,7 @@ impl SessionCache {
     }
 
     /// Insert a shell into the cache. If at capacity, evict the globally oldest
-    /// shell first. The evicted entry's key stays stale in the reverse index and
-    /// is cleaned up lazily on checkout or during prune.
+    /// shell first and clean its key from the `by_ip` reverse index immediately.
     fn insert(&mut self, ip: String, shell: PtyShell, lease: SingletonLease<JumpserverTransport>) {
         if let Some(max) = self.max_cached_sessions {
             if max == 0 {
@@ -126,7 +153,17 @@ impl SessionCache {
                 return;
             }
             while self.shells.len() >= max {
-                self.shells.pop_first();
+                if let Some((evicted_key, evicted_entry)) = self.shells.pop_first() {
+                    if let Some(keys) = self.by_ip.get_mut(&evicted_entry.ip) {
+                        keys.retain(|k| *k != evicted_key);
+                        if keys.is_empty() {
+                            self.by_ip.remove(&evicted_entry.ip);
+                        }
+                    }
+                    // Dropping `evicted_entry.shell` triggers best-effort
+                    // `SSH_MSG_CHANNEL_CLOSE` via `PtyShell::drop`.
+                    drop(evicted_entry);
+                }
             }
         }
         let now = Instant::now();
@@ -181,11 +218,18 @@ pub struct JumpserverGateway {
     max_idle_time: Duration,
     session_cache: Arc<Mutex<SessionCache>>,
     session_idle_timeout: Duration,
+    active_sessions: Arc<AtomicUsize>,
 }
 
 struct JumpserverTransportState {
-    handle: russh::client::Handle<ClientHandler>,
+    conn: SshConnection,
     connect_timeout: Duration,
+}
+
+impl Drop for JumpserverTransportState {
+    fn drop(&mut self) {
+        self.conn.abort_transport();
+    }
 }
 
 impl JumpserverGateway {
@@ -207,24 +251,27 @@ impl JumpserverGateway {
             max_idle_time,
             session_cache: Arc::new(Mutex::new(SessionCache::new(max_cached_sessions))),
             session_idle_timeout,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Resolve the configured TOTP secret to its plaintext base32 value. An empty
-    /// configured value means "no static MFA secret" and short-circuits.
-    async fn resolve_totp_secret(&self) -> Result<String> {
+    /// Resolve the configured TOTP secret to its plaintext base32 value wrapped
+    /// in `Zeroizing`. An empty configured value means "no static MFA secret".
+    async fn resolve_totp_secret(&self) -> Result<Zeroizing<String>> {
         if self.fields.totp_secret_base32.is_empty() {
-            return Ok(String::new());
+            return Ok(Zeroizing::new(String::new()));
         }
-        let resolver = self
-            .config
-            .read()
-            .await
-            .secret_resolver(Some(&self.fields.identity_file));
-        let value = crate::config::Secret::from_reference(&self.fields.totp_secret_base32)
-            .resolve(&resolver)
-            .context("failed to resolve jumpserver TOTP secret")?;
-        Ok(value.to_string())
+        let app_config = self.config.read().await.clone();
+        let identity_file = self.fields.identity_file.clone();
+        let secret_ref = self.fields.totp_secret_base32.clone();
+        tokio::task::spawn_blocking(move || {
+            let resolver = app_config.secret_resolver(Some(&identity_file));
+            crate::config::Secret::from_reference(&secret_ref)
+                .resolve(&resolver)
+                .context("failed to resolve jumpserver TOTP secret")
+        })
+        .await
+        .context("TOTP secret resolution task panicked")?
     }
 
     async fn ensure_transport(&self) -> Result<SingletonLease<JumpserverTransport>, GatewayError> {
@@ -232,22 +279,20 @@ impl JumpserverGateway {
             let result = tokio::time::timeout(
                 self.config.read().await.ssh.connect_timeout,
                 self.transport.checkout_or_insert_with(|| async {
-                    self.establish_transport()
-                        .await
-                        .map(AsyncMutex::new)
-                        .map_err(|e| {
-                            if let Some(rejection) = e.downcast_ref::<HostKeyRejection>() {
-                                GatewayError::host_key(anyhow!(rejection.user_message(Some(
-                                    &format!("xho host trust {}", self.gateway_name)
-                                ))))
-                            } else {
-                                GatewayError::transport(anyhow!(
-                                    "failed to establish jumpserver transport for '{}': {}",
-                                    self.gateway_name,
-                                    e
-                                ))
-                            }
-                        })
+                    self.establish_transport().await.map_err(|e| {
+                        if let Some(rejection) = e.downcast_ref::<HostKeyRejection>() {
+                            GatewayError::host_key(anyhow!(rejection.user_message(Some(&format!(
+                                "xho host trust {}",
+                                self.gateway_name
+                            )))))
+                        } else {
+                            GatewayError::transport(anyhow!(
+                                "failed to establish jumpserver transport for '{}': {}",
+                                self.gateway_name,
+                                e
+                            ))
+                        }
+                    })
                 }),
             )
             .await
@@ -273,47 +318,49 @@ impl JumpserverGateway {
         } else {
             std::path::PathBuf::from(&self.fields.known_hosts_path)
         };
-        let mut handle = connect_handle_with_known_hosts(
+        let opts = SshConnectOptions::from_app_config(
             &self.fields.host,
             self.fields.port,
             &app_config,
             &known_hosts,
-        )
-        .await?;
+        );
+        let mut conn = connect_ssh(&opts).await?;
 
         let totp_secret = self.resolve_totp_secret().await?;
-        let mfa_config = MfaConfig {
-            totp_secret_base32: totp_secret,
+        let mut mfa_config = MfaConfig {
+            totp_secret_base32: totp_secret.as_str().to_string(),
             digits: self.fields.totp_digits,
             period: self.fields.totp_period,
             ..MfaConfig::default()
         };
-        let mfa = if mfa_config.totp_secret_base32.is_empty() {
-            None
-        } else {
-            Some(&mfa_config)
-        };
-        let auth_prompter: Option<&AuthPrompter> = if mfa_config.totp_secret_base32.is_empty() {
-            Some(self.auth_prompter.as_ref())
-        } else {
-            None
-        };
+        let has_totp = !totp_secret.is_empty();
+        let mfa = has_totp.then_some(&mfa_config);
+        let auth_prompter: Option<&AuthPrompter> =
+            (!has_totp).then_some(self.auth_prompter.as_ref());
 
-        authenticate_with_key(
-            &mut handle,
+        let auth_result = authenticate_publickey_timeout(
+            &mut conn,
             &self.fields.user,
             &self.fields.identity_file,
             &self.gateway_name,
             mfa,
             self.fields.pubkey_accepted_algorithms.as_deref(),
             auth_prompter,
+            app_config.ssh.connect_timeout,
         )
-        .await?;
+        .await;
+        // Wipe TOTP secret from the temporary MfaConfig immediately after auth.
+        zeroize::Zeroize::zeroize(&mut mfa_config.totp_secret_base32);
+
+        if let Err(err) = auth_result {
+            conn.abort_transport();
+            return Err(err);
+        }
 
         info!(gateway = %self.gateway_name, "jumpserver SSH transport established");
 
         Ok(JumpserverTransportState {
-            handle,
+            conn,
             connect_timeout: app_config.ssh.connect_timeout,
         })
     }
@@ -327,6 +374,16 @@ impl JumpserverGateway {
         self.session_cache.lock().clear();
     }
 
+    async fn command_read_timeout(&self, connect_timeout: Duration) -> Duration {
+        self.config
+            .read()
+            .await
+            .ssh
+            .inactivity_timeout
+            .unwrap_or(DEFAULT_COMMAND_READ_TIMEOUT)
+            .max(connect_timeout)
+    }
+
     /// Open a fresh PTY channel on the shared transport and navigate the asset
     /// menu to `target`'s shell prompt. Returns the navigated shell.
     async fn open_target_shell(
@@ -335,22 +392,23 @@ impl JumpserverGateway {
         target: &str,
     ) -> Result<PtyShell, GatewayError> {
         let transport = lease.resource();
-        let (channel, connect_timeout) = {
-            let guard = transport.lock().await;
-            if guard.handle.is_closed() {
-                return Err(GatewayError::transport(anyhow!(
-                    "jumpserver SSH transport is closed"
-                )));
-            }
-            let channel = guard.handle.channel_open_session().await.map_err(|e| {
+        if transport.conn.is_closed() {
+            return Err(GatewayError::transport(anyhow!(
+                "jumpserver SSH transport is closed"
+            )));
+        }
+        let connect_timeout = transport.connect_timeout;
+        let channel = open_session_channel_timeout(&transport.conn, connect_timeout)
+            .await
+            .map_err(|e| {
                 GatewayError::transport(anyhow!("failed to open jumpserver PTY channel: {}", e))
             })?;
-            (channel, guard.connect_timeout)
-        };
 
-        request_default_pty(&channel).await.map_err(|e| {
-            GatewayError::transport(anyhow!("failed to request jumpserver PTY: {}", e))
-        })?;
+        request_default_pty(&channel, connect_timeout)
+            .await
+            .map_err(|e| {
+                GatewayError::transport(anyhow!("failed to request jumpserver PTY: {}", e))
+            })?;
         let mut shell = PtyShell::new(
             channel,
             SHELL_PROMPT_SUFFIXES
@@ -371,12 +429,18 @@ impl JumpserverGateway {
         // and reused for subsequent exec/copy operations, so the env vars set
         // here persist for the lifetime of the shell process. Best-effort: a
         // failure is logged but does not abort the operation.
-        if self.fields.suppress_history {
-            if let Err(e) = Self::suppress_history(&mut shell).await {
-                debug!(gateway = %self.gateway_name,
-                    "history suppression failed (non-fatal): {}", e);
-            }
+        if self.fields.suppress_history
+            && let Err(e) = Self::suppress_history(&mut shell).await
+        {
+            debug!(gateway = %self.gateway_name,
+                "history suppression failed (non-fatal): {}", e);
         }
+
+        // Switch from the shorter connect/navigation timeout to the command
+        // read timeout so silent long-running commands (e.g. `sleep 60`) are
+        // not killed prematurely.
+        let cmd_timeout = self.command_read_timeout(connect_timeout).await;
+        shell.set_read_timeout(cmd_timeout);
 
         Ok(shell)
     }
@@ -437,7 +501,8 @@ impl JumpserverGateway {
         let ip = derive_target_ip(target);
         let (shell, lease) = self.acquire_shell(target).await?;
         let return_fn = self.make_return_fn(ip, lease.clone());
-        let guard: Box<dyn Send> = Box::new(lease);
+        let active_guard = ActiveSessionGuard::acquire(self.active_sessions.clone());
+        let guard: Box<dyn Send> = Box::new((lease, active_guard));
         Ok(
             Box::new(JumpserverSession::new(shell, guard, Some(return_fn)))
                 as Box<dyn TargetSession>,
@@ -460,17 +525,6 @@ impl JumpserverGateway {
         })
     }
 
-    async fn effective_shell(&self, cli_shell: &str, no_shell: bool) -> String {
-        let cli_shell = (!cli_shell.is_empty()).then_some(cli_shell);
-        let defaults_shell = {
-            let config = self.config.read().await;
-            load_server_config(Path::new(&config.ssh.server_config_path))
-                .map(|server_config| server_config.defaults.shell)
-                .unwrap_or_default()
-        };
-        resolve_shell(cli_shell, no_shell, None, &defaults_shell).unwrap_or_default()
-    }
-
     /// Send a history-suppression sequence to the navigated asset shell. Run
     /// once per shell; subsequent commands won't pollute `~/.bash_history`.
     ///
@@ -483,7 +537,7 @@ impl JumpserverGateway {
     async fn suppress_history(shell: &mut PtyShell) -> Result<()> {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         shell
-            .run_command_plain(
+            .run_command_in_shell(
                 "HISTFILE=/dev/null; HISTSIZE=0; SAVEHIST=0; \
                  set +o history 2>/dev/null; unset PROMPT_COMMAND 2>/dev/null; \
                  history -c 2>/dev/null; true",
@@ -518,7 +572,17 @@ impl JumpserverGateway {
         let mut search_sent = false;
         let mut asset_id_sent = false;
         let mut mfa_sent = false;
+        let total_budget = (shell.read_timeout() * 3).max(Duration::from_secs(60));
+        let deadline = Instant::now() + total_budget;
+        let mut iterations = 0usize;
         loop {
+            iterations += 1;
+            if iterations > MAX_NAVIGATION_ITERATIONS || Instant::now() > deadline {
+                bail!(
+                    "jumpserver menu navigation for {} exceeded time/iteration limit",
+                    target
+                );
+            }
             let chunk = shell.read_chunk().await?;
             shell.extend_pending(&chunk);
             let text = shell.pending_text();
@@ -526,22 +590,26 @@ impl JumpserverGateway {
             if !mfa_sent && strip_ansi(&text).contains(MFA_PROMPT_CONTAINS) {
                 let totp_secret = self.resolve_totp_secret().await?;
                 let code = if !totp_secret.is_empty() {
-                    let mfa_config = MfaConfig {
-                        totp_secret_base32: totp_secret,
+                    let mut mfa_config = MfaConfig {
+                        totp_secret_base32: totp_secret.as_str().to_string(),
                         digits: self.fields.totp_digits,
                         period: self.fields.totp_period,
                         ..MfaConfig::default()
                     };
-                    super::auth::generate_totp(&mfa_config)?
+                    let res = super::auth::generate_totp(&mfa_config);
+                    zeroize::Zeroize::zeroize(&mut mfa_config.totp_secret_base32);
+                    Zeroizing::new(res?)
                 } else {
-                    (self.auth_prompter)(AuthPrompt {
-                        gateway_name: self.gateway_name.clone(),
-                        message: format!("jumpserver '{}' requested MFA", self.gateway_name),
-                        secret: true,
-                    })
-                    .await?
+                    Zeroizing::new(
+                        (self.auth_prompter)(AuthPrompt {
+                            gateway_name: self.gateway_name.clone(),
+                            message: format!("jumpserver '{}' requested MFA", self.gateway_name),
+                            secret: true,
+                        })
+                        .await?,
+                    )
                 };
-                shell.write_line(&code).await?;
+                shell.write_line(code.as_str()).await?;
                 shell.clear_pending();
                 mfa_sent = true;
                 info!(gateway = %self.gateway_name, target = %target, "jumpserver MFA completed");
@@ -676,6 +744,7 @@ impl Gateway for JumpserverGateway {
         // transport — the wedge follows the SSH connection, and reconnecting
         // often lands on a healthy relay worker.
         for attempt in 0..=1 {
+            let _active_guard = ActiveSessionGuard::acquire(self.active_sessions.clone());
             let (shell, lease) = self.acquire_shell(target).await?;
 
             match crate::daemon::session::shell_copy::run(shell, &mut spec).await {
@@ -701,6 +770,13 @@ impl Gateway for JumpserverGateway {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
+                    if shell_copy::is_unsupported_error(&e) {
+                        return Err(GatewayError::unsupported(e));
+                    }
+                    if shell_copy::is_stall_class(&e) || is_transport_error(&e) {
+                        self.invalidate_transport(lease.generation()).await;
+                        return Err(GatewayError::transport(e));
+                    }
                     return Err(GatewayError::execution(e));
                 }
             }
@@ -709,8 +785,13 @@ impl Gateway for JumpserverGateway {
     }
 
     async fn prune_idle(&self) {
-        let _ = self.transport.prune_idle(self.max_idle_time).await;
+        // Prune cached shells FIRST so their cloned transport leases drop
+        // before checking whether the singleton transport is idle.
         self.session_cache.lock().prune(self.session_idle_timeout);
+        let _ = self
+            .transport
+            .prune_idle_with(self.max_idle_time, |t| !t.conn.is_closed())
+            .await;
     }
 
     async fn trust_host_key(
@@ -736,7 +817,7 @@ impl Gateway for JumpserverGateway {
             },
         )
         .await
-        .map_err(GatewayError::transport)?;
+        .map_err(classify_trust_endpoint_error)?;
         let (state, algorithm, fingerprint, known_fingerprint) = outcome.into_parts();
         Ok(crate::protocol::TrustOutcome {
             state,
@@ -757,6 +838,7 @@ impl Gateway for JumpserverGateway {
         if spec.resume.is_empty() || spec.recursive {
             return Ok(super::fresh_resume_entries(&spec.resume));
         }
+        let _active_guard = ActiveSessionGuard::acquire(self.active_sessions.clone());
         let ip = derive_target_ip(target);
         let (mut shell, lease) = self.acquire_shell(target).await?;
         let entries =
@@ -769,12 +851,13 @@ impl Gateway for JumpserverGateway {
 
     async fn pool_status(&self) -> Vec<ConnectionStatusSnapshot> {
         let generation = self.transport.current_generation().await.unwrap_or(0);
+        let active = self.active_sessions.load(Ordering::Relaxed);
         let idle = self.session_cache.lock().len();
         let capacity = self.fields.max_cached_sessions.unwrap_or(0);
         vec![ConnectionStatusSnapshot {
             key: format!("{}:sessions", self.gateway_name),
             generation,
-            active: 0,
+            active,
             idle,
             capacity,
         }]

@@ -17,7 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::daemon::jumpserver_engine::{PtyShell, make_marker};
 
 use super::{
-    SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession, unsupported,
+    SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession,
+    session_event_channel, unsupported,
 };
 
 /// Shell snippet that locates `sftp-server`, switches the PTY to raw mode, and
@@ -132,19 +133,16 @@ impl JumpserverSession {
 impl TargetSession for JumpserverSession {
     fn split(self: Box<Self>) -> (SessionWriter, SessionStream) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let (events_tx, stream) = session_event_channel();
         tokio::spawn(run_jumpserver_driver(*self, cmd_rx, events_tx));
-        (
-            SessionWriter { tx: cmd_tx },
-            SessionStream { rx: events_rx },
-        )
+        (SessionWriter { tx: cmd_tx }, stream)
     }
 }
 
 async fn run_jumpserver_driver(
     mut sess: JumpserverSession,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
-    events_tx: mpsc::UnboundedSender<SessionEvent>,
+    events_tx: mpsc::Sender<SessionEvent>,
 ) {
     let mut cmd_closed = false;
     let mut pending_stdin: std::collections::VecDeque<Vec<u8>> = Default::default();
@@ -152,6 +150,8 @@ async fn run_jumpserver_driver(
 
     loop {
         tokio::select! {
+            biased;
+            _ = events_tx.closed() => break,
             cmd = cmd_rx.recv(), if !cmd_closed => match cmd {
                 Some(SessionCommand::Pty { cols, rows, reply, .. }) => {
                     let _ = reply.send(sess.request_pty(cols, rows).await);
@@ -212,7 +212,7 @@ async fn run_jumpserver_driver(
             },
             ev = sess.next_event() => match ev {
                 Some(e) => {
-                    if events_tx.send(e).is_err() {
+                    if events_tx.send(e).await.is_err() {
                         break;
                     }
                 }
@@ -335,10 +335,10 @@ impl JumpserverSession {
     }
 
     async fn shell(&mut self) -> Result<()> {
-        if let Some(shell) = self.shell.as_mut() {
-            if self.pty_requested || (self.cols > 0 && self.rows > 0) {
-                shell.window_change(self.cols, self.rows).await;
-            }
+        if let Some(shell) = self.shell.as_mut()
+            && (self.pty_requested || (self.cols > 0 && self.rows > 0))
+        {
+            shell.window_change(self.cols, self.rows).await;
         }
         self.start_raw(None)
     }

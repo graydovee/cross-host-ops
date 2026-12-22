@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -52,6 +53,12 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.reaper_interval.is_zero() {
+            bail!("server.reaper_interval must be greater than 0");
+        }
+        if matches!(self.inactivity_timeout, Some(d) if d.is_zero()) {
+            bail!("server.inactivity_timeout must be greater than 0 when set");
+        }
         if !self.local.enable && !self.remote.enable && !self.proxy.enable {
             bail!(
                 "at least one of server.local.enable, server.remote.enable, or server.proxy.enable must be true"
@@ -68,16 +75,26 @@ impl ServerConfig {
                     if self.local.tcp_bind.trim().is_empty() {
                         bail!("server.local.tcp_bind must not be empty when transport = tcp");
                     }
-                    if self.local.tcp_bind.parse::<SocketAddr>().is_err()
-                        && !self.local.tcp_bind.ends_with(":0")
-                    {
-                        bail!(
-                            "server.local.tcp_bind is not a valid bind address: {}",
+                    let bind_addr: SocketAddr = self.local.tcp_bind.parse().map_err(|_| {
+                        anyhow::anyhow!(
+                            "server.local.tcp_bind is not a valid socket address: {}",
                             self.local.tcp_bind
+                        )
+                    })?;
+                    if !bind_addr.ip().is_loopback() {
+                        bail!(
+                            "server.local.tcp_bind must use a loopback address (got {})",
+                            bind_addr
                         );
+                    }
+                    if self.local.tcp_lock_file.trim().is_empty() {
+                        bail!("server.local.tcp_lock_file must not be empty when transport = tcp");
                     }
                 }
             }
+        }
+        if self.remote.reverse_proxy_enable && !self.remote.enable {
+            bail!("server.remote.reverse_proxy_enable requires server.remote.enable = true");
         }
         if self.remote.enable {
             if self.remote.user.trim().is_empty() {
@@ -148,7 +165,7 @@ impl Default for LocalServerConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RemoteServerConfig {
     pub enable: bool,
@@ -166,6 +183,23 @@ pub struct RemoteServerConfig {
     /// same `authorized_keys_path` and register as dynamic gateways.
     /// Requires `enable = true`.
     pub reverse_proxy_enable: bool,
+}
+
+impl fmt::Debug for RemoteServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteServerConfig")
+            .field("enable", &self.enable)
+            .field("listen_addr", &self.listen_addr)
+            .field("user", &self.user)
+            .field("host_key_path", &self.host_key_path)
+            .field("authorized_keys_path", &self.authorized_keys_path)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("reverse_proxy_enable", &self.reverse_proxy_enable)
+            .finish()
+    }
 }
 
 impl Default for RemoteServerConfig {
@@ -206,10 +240,79 @@ impl Default for ProxyServerConfig {
     fn default() -> Self {
         Self {
             enable: true,
-            listen_addr: "0.0.0.0:2222".to_string(),
+            listen_addr: "127.0.0.1:2222".to_string(),
             host_key_path: "~/.xho/host_key".to_string(),
             authorized_keys_path: "~/.xho/proxy_authorized_keys".to_string(),
             sftp_server_path: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::path::LocalTransport;
+
+    #[test]
+    fn proxy_default_enabled_on_loopback() {
+        let cfg = ProxyServerConfig::default();
+        assert!(cfg.enable);
+        assert_eq!(cfg.listen_addr, "127.0.0.1:2222");
+    }
+
+    #[test]
+    fn remote_debug_redacts_bootstrap_token() {
+        let cfg = RemoteServerConfig {
+            bootstrap_token: Some("super-secret-bootstrap-token".to_string()),
+            ..Default::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret-bootstrap-token"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn validate_rejects_zero_reaper_interval() {
+        let cfg = ServerConfig {
+            reaper_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_zero_inactivity_timeout() {
+        let cfg = ServerConfig {
+            inactivity_timeout: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_tcp_bind_requires_valid_loopback_socket_addr() {
+        let mut cfg = ServerConfig::default();
+        cfg.local.enable = true;
+        cfg.local.transport = LocalTransport::Tcp;
+
+        cfg.local.tcp_bind = "garbage:0".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.local.tcp_bind = "0.0.0.0:12345".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.local.tcp_bind = "127.0.0.1:0".to_string();
+        assert!(cfg.validate().is_ok());
+
+        cfg.local.tcp_bind = "[::1]:0".to_string();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_reverse_proxy_when_remote_disabled() {
+        let mut cfg = ServerConfig::default();
+        cfg.remote.enable = false;
+        cfg.remote.reverse_proxy_enable = true;
+        assert!(cfg.validate().is_err());
     }
 }

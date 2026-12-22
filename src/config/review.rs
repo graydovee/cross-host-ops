@@ -3,9 +3,12 @@ use std::env;
 use std::fmt;
 use std::time::Duration;
 
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::duration::{deserialize_duration, serialize_duration};
+use super::secret::{Secret, SecretResolver};
 
 /// AI review configuration. The LLM connection fields (endpoint/model/api_key/
 /// timeout/headers/failure_action) are shared between all reviewed operation
@@ -38,7 +41,7 @@ impl fmt::Debug for ReviewConfig {
         f.debug_struct("ReviewConfig")
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
-            .field("api_key", &"<redacted>")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout", &self.timeout)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("failure_action", &self.failure_action)
@@ -53,13 +56,37 @@ impl Default for ReviewConfig {
         Self {
             endpoint: default_review_endpoint(),
             model: default_review_model(),
-            api_key: default_review_api_key(),
+            // Never eagerly capture ambient env secrets into the serializable
+            // config struct; callers resolve env fallback at runtime via
+            // `resolved_api_key()`.
+            api_key: None,
             timeout: Duration::from_secs(10),
             headers: HashMap::new(),
             failure_action: ReviewAction::Deny,
             exec: ReviewExecConfig::default(),
             copy: ReviewCopyConfig::default(),
         }
+    }
+}
+
+impl ReviewConfig {
+    /// Validate review configuration parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.timeout.is_zero() {
+            bail!("review.timeout must be greater than 0");
+        }
+        Ok(())
+    }
+
+    /// Resolve the API key at runtime: explicit `[review].api_key` (supporting
+    /// `vault:`, `env:`, `file:`, or legacy literal) takes precedence, falling
+    /// back to `XHO_REVIEW_API_KEY` / `OPENAI_API_KEY` environment variables.
+    pub fn resolved_api_key(&self, resolver: &SecretResolver) -> Result<Option<Zeroizing<String>>> {
+        if let Some(raw) = self.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let resolved = Secret::from_reference(raw).resolve(resolver)?;
+            return Ok(Some(resolved));
+        }
+        Ok(default_review_api_key().map(Zeroizing::new))
     }
 }
 
@@ -341,5 +368,56 @@ impl fmt::Display for RiskLevel {
             RiskLevel::Risky => write!(f, "risky"),
             RiskLevel::Dangerous => write!(f, "dangerous"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_does_not_capture_ambient_env_api_key() {
+        let cfg = ReviewConfig::default();
+        assert!(cfg.api_key.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_api_key_and_header_values() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer sk-secret-header".to_string(),
+        );
+        let cfg = ReviewConfig {
+            api_key: Some("sk-secret-key".to_string()),
+            headers,
+            ..Default::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-secret-key"));
+        assert!(!rendered.contains("sk-secret-header"));
+        assert!(rendered.contains("Authorization"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn validate_rejects_zero_timeout() {
+        let mut cfg = ReviewConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.timeout = Duration::ZERO;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn resolved_api_key_prefers_explicit_config_entry() {
+        let cfg = ReviewConfig {
+            api_key: Some("explicit-key".to_string()),
+            ..Default::default()
+        };
+        let resolved = cfg
+            .resolved_api_key(&SecretResolver::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*resolved, "explicit-key");
     }
 }

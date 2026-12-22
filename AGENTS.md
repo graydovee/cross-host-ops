@@ -19,7 +19,7 @@ cargo build --release                         # release (binaries: target/releas
 cargo test                                    # all tests (unit + property tests under tests/)
 cargo test --test <name>                      # one integration test, e.g. in_process_rpc_test
 cargo fmt --all                               # format
-cargo clippy --all-targets                    # lint (note: lib.rs globally allows many clippy lints)
+cargo clippy --all-targets -- -D warnings     # lint (0 warnings enforced in CI)
 ```
 
 - Rust **edition 2024**, stable toolchain. Docker builds use `rust:1-bookworm`.
@@ -127,10 +127,13 @@ If a document seems truly necessary mid-task, first explain why (in Chinese) and
 
 ## Platform compatibility (real gotchas here)
 
-- **Unix-only PTY/terminal code.** `src/cli/exec.rs`, `src/cli/prompt.rs`, `src/daemon/session/local.rs` use `libc` calls (`tcgetattr`, `openpty`, `ioctl(TIOCSWINSZ)`). Guard with `#[cfg(unix)]`. There is no Windows support.
-- **`ioctl` request casts differ by libc.** `TIOCSWINSZ` must be cast `as _` (not a fixed c_int) — a hardcoded cast broke the `x86_64-unknown-linux-musl` build before. Keep casts generic.
-- **Darwin vs Linux libc** differ on some PTY/`libc::` signatures — cross-compile both (`cargo build --target aarch64-apple-darwin`) before shipping PTY changes. Recent commits fixed several; don't regress.
-- **Root vs non-root paths** differ: root daemon uses `/var/run/xho/xhod.sock` and `/etc/xho/`; users use `~/.xho/`. See `src/config/path.rs`.
+- **First-class Unix + Windows support (both Windows SSH targets and native Windows `xho`/`xhod` hosts).**
+  - Local PTY/terminal code is platform-split: Unix uses `openpty`/`termios`/`SIGWINCH`/`ioctl(TIOCSWINSZ as _)` (`src/cli/tty_unix.rs`, `src/daemon/session/local/unix.rs`); Windows uses Win32 Console API + `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`src/cli/tty_windows.rs`), ConPTY + overlapped named pipes + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Objects (`src/daemon/session/local/windows.rs`), and authenticated loopback TCP IPC (`x-xho-local-token`).
+  - Windows OpenSSH remote targets are supported via `TargetOs`/`ShellDialect` (`Cmd`, `PowerShell` `-EncodedCommand`, `Posix`), `OpenSSH_for_Windows` banner detection, `NormalizedPath` (`C:\...`, `C:/...`, `/C:/...`, UNC), and SFTP drive-root/tilde handling.
+  - Cross-platform secure file ops live in `src/secure_fs.rs` (`atomic_write_secure`, Unix `0o600`/`0o700` and Windows owner-only SDDL DACLs, and `std::fs::File::try_lock()` for `flock(2)`/`LockFileEx`).
+- **`ioctl` request casts differ by libc.** `TIOCSWINSZ` must be cast `as _` (not a fixed `c_int`) — a hardcoded cast broke the `x86_64-unknown-linux-musl` build before. Keep casts generic.
+- **Darwin vs Linux libc** differ on some PTY/`libc::` signatures — cross-compile both (`cargo build --target aarch64-apple-darwin`) and keep `windows-sys` features/guards compiling cleanly before shipping PTY or OS-API changes.
+- **Root vs non-root paths** differ on Unix: root daemon uses `/var/run/xho/xhod.sock` and `/etc/xho/`; users use `~/.xho/` (and Windows expands `~\...`, `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`). See `src/config/path.rs`.
 
 ## Tests
 

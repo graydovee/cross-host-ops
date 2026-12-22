@@ -50,7 +50,7 @@ fn build_server_toml(entries: &[GenServerEntry]) -> String {
     let mut content = String::new();
     content.push_str("[defaults]\n");
     content.push_str("identity_file = \"/tmp/test_default_key\"\n");
-    content.push_str("\n");
+    content.push('\n');
 
     for entry in entries {
         content.push_str(&format!("[servers.{}]\n", entry.alias));
@@ -60,7 +60,7 @@ fn build_server_toml(entries: &[GenServerEntry]) -> String {
         if !entry.use_key {
             content.push_str(&format!("password = \"pass_{}\"\n", entry.alias));
         }
-        content.push_str("\n");
+        content.push('\n');
     }
 
     content

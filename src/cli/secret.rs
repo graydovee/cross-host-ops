@@ -11,29 +11,34 @@ use anyhow::{Context, Result, anyhow, bail};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::config::{
-    AppConfig, ServerConfigFile, default_config_path, expand_tilde, load_server_config,
+    AppConfig, ServerConfigFile, default_config_path, expand_config_path, load_server_config,
 };
 use crate::secret::Vault;
 
-use super::args::SecretCommand;
+use super::args::{OutputFormat, SecretCommand};
 use super::prompt::prompt_for_auth_input;
 
 pub(crate) fn run_secret_command(
     config_path: Option<&Path>,
     command: SecretCommand,
+    output_format: OutputFormat,
 ) -> Result<i32> {
     match command {
-        SecretCommand::Encrypt { dry_run } => encrypt(config_path, dry_run),
-        SecretCommand::Set { name } => set(config_path, &name),
-        SecretCommand::List => list(config_path),
-        SecretCommand::Rekey { old, new } => rekey(config_path, &old, &new),
+        SecretCommand::Encrypt { dry_run } => encrypt(config_path, dry_run, output_format),
+        SecretCommand::Set { name } => set(config_path, &name, output_format),
+        SecretCommand::List => list(config_path, output_format),
+        SecretCommand::Rekey { old, new } => rekey(config_path, &old, &new, output_format),
     }
 }
 
-/// Load the daemon config (and its sibling server.toml) from the given path,
-/// or the default `~/.xho/config.toml` when `config_path` is `None`.
+/// Load the daemon config from the given path, or the default
+/// `~/.xho/config.toml` when `config_path` is `None`.
+///
+/// Returns default config only when the file does not exist; syntax or
+/// permission errors are propagated so `--config` never silently falls back to
+/// the wrong vault path.
 fn load_app(config_path: Option<&Path>) -> Result<AppConfig> {
-    Ok(AppConfig::load(config_path).unwrap_or_default())
+    AppConfig::load(config_path)
 }
 
 /// Backends that indicate a value is already an indirection reference and
@@ -52,22 +57,34 @@ fn vault_path(config: &AppConfig) -> PathBuf {
     config.vault_path()
 }
 
-/// Resolve the identity file used to derive the vault key.
+/// Resolve the identity file used to derive the vault key without re-reading
+/// `server.toml` from disk.
 ///
 /// Priority: `[secret].key_source` → the daemon's own host key (when remote is
-/// enabled) → `server.toml`'s `[defaults].identity_file`. Returns an error with
-/// guidance if none is available.
+/// enabled) → `server.toml`'s `[defaults].identity_file`.
 fn key_source(config: &AppConfig, server_config: &ServerConfigFile) -> Result<String> {
-    let _ = server_config;
-    config
-        .default_secret_key_source()
-        .and_then(|source| expand_tilde(&source))
-        .map_err(|_| anyhow!(
-            "no vault key source: set [secret].key_source in config.toml, enable [server.remote], or set [defaults].identity_file in server.toml"
-        ))
+    let raw = config
+        .secret
+        .key_source
+        .clone()
+        .or_else(|| {
+            if config.server.remote.enable {
+                Some(config.server.remote.host_key_path.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| server_config.defaults.identity_file.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "no vault key source: set [secret].key_source in config.toml, \
+                 enable [server.remote], or set [defaults].identity_file in server.toml"
+            )
+        })?;
+    expand_config_path(&raw)
 }
 
-fn set(config_path: Option<&Path>, name: &str) -> Result<i32> {
+fn set(config_path: Option<&Path>, name: &str, output_format: OutputFormat) -> Result<i32> {
     let config = load_app(config_path)?;
     let server_config = load_server_config(Path::new(&config.ssh.server_config_path))?;
     let key = key_source(&config, &server_config)?;
@@ -83,7 +100,16 @@ fn set(config_path: Option<&Path>, name: &str) -> Result<i32> {
     vault.set(name, &value, &key)?;
     vault.save()?;
 
-    if existed {
+    if matches!(output_format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": if existed { "updated" } else { "stored" },
+                "name": name,
+                "vault_path": path.display().to_string(),
+            })
+        );
+    } else if existed {
         println!("updated secret '{name}' in {}", path.display());
     } else {
         println!("stored secret '{name}' in {}", path.display());
@@ -91,15 +117,29 @@ fn set(config_path: Option<&Path>, name: &str) -> Result<i32> {
     Ok(0)
 }
 
-fn list(config_path: Option<&Path>) -> Result<i32> {
+fn list(config_path: Option<&Path>, output_format: OutputFormat) -> Result<i32> {
     let config = load_app(config_path)?;
     let path = vault_path(&config);
     if !path.exists() {
-        println!("no vault at {}", path.display());
+        if matches!(output_format, OutputFormat::Json) {
+            println!(
+                "{}",
+                serde_json::json!({ "vault_path": path.display().to_string(), "entries": [] })
+            );
+        } else {
+            println!("no vault at {}", path.display());
+        }
         return Ok(0);
     }
     let vault = Vault::open(&path)?;
     let names = vault.list();
+    if matches!(output_format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::json!({ "vault_path": path.display().to_string(), "entries": names })
+        );
+        return Ok(0);
+    }
     if names.is_empty() {
         println!("vault {} is empty", path.display());
         return Ok(0);
@@ -110,16 +150,32 @@ fn list(config_path: Option<&Path>) -> Result<i32> {
     Ok(0)
 }
 
-fn rekey(config_path: Option<&Path>, old: &str, new: &str) -> Result<i32> {
+fn rekey(
+    config_path: Option<&Path>,
+    old: &str,
+    new: &str,
+    output_format: OutputFormat,
+) -> Result<i32> {
     let config = load_app(config_path)?;
     let path = vault_path(&config);
-    let old = expand_tilde(old)?;
-    let new = expand_tilde(new)?;
+    let old = expand_config_path(old)?;
+    let new = expand_config_path(new)?;
 
     let mut vault = Vault::open(&path)?;
     vault.rekey(&old, &new)?;
     vault.save()?;
-    println!("re-encrypted vault {} under {}", path.display(), new);
+    if matches!(output_format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "rekey",
+                "vault_path": path.display().to_string(),
+                "new_key_source": new,
+            })
+        );
+    } else {
+        println!("re-encrypted vault {} under {}", path.display(), new);
+    }
     Ok(0)
 }
 
@@ -133,7 +189,11 @@ struct Found {
     file: &'static str,
 }
 
-fn encrypt(config_path_arg: Option<&Path>, dry_run: bool) -> Result<i32> {
+fn encrypt(
+    config_path_arg: Option<&Path>,
+    dry_run: bool,
+    output_format: OutputFormat,
+) -> Result<i32> {
     let config = load_app(config_path_arg)?;
     let server_config = load_server_config(Path::new(&config.ssh.server_config_path))?;
     // Resolve the config file path actually loaded, so rewriting targets the
@@ -156,16 +216,40 @@ fn encrypt(config_path_arg: Option<&Path>, dry_run: bool) -> Result<i32> {
     }
 
     if found.is_empty() {
-        println!("no plaintext secrets found; nothing to encrypt");
+        if matches!(output_format, OutputFormat::Json) {
+            println!(
+                "{}",
+                serde_json::json!({ "action": "encrypt", "dry_run": dry_run, "encrypted": [] })
+            );
+        } else {
+            println!("no plaintext secrets found; nothing to encrypt");
+        }
         return Ok(0);
     }
 
     if dry_run {
-        println!("would encrypt {} secret(s):", found.len());
-        for f in &found {
-            println!("  {} ({}) -> vault:{}", f.entry, f.file, f.entry);
+        if matches!(output_format, OutputFormat::Json) {
+            let items: Vec<_> = found
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "entry": f.entry,
+                        "file": f.file,
+                        "reference": format!("vault:{}", f.entry),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({ "action": "encrypt", "dry_run": true, "encrypted": items })
+            );
+        } else {
+            println!("would encrypt {} secret(s):", found.len());
+            for f in &found {
+                println!("  {} ({}) -> vault:{}", f.entry, f.file, f.entry);
+            }
+            println!("(dry run; no files modified)");
         }
-        println!("(dry run; no files modified)");
         return Ok(0);
     }
 
@@ -177,23 +261,46 @@ fn encrypt(config_path_arg: Option<&Path>, dry_run: bool) -> Result<i32> {
     }
     vault.save()?;
 
-    // Rewrite the documents in place now that the vault is persisted.
+    // Atomically rewrite the documents in place now that the vault is
+    // persisted. Do not leave plaintext `.bak` files behind on disk.
     if let Some(doc) = server_doc.as_mut() {
         rewrite_server_secrets(doc);
-        backup_and_write(&server_path, &doc.to_string())?;
+        write_config_secure(&server_path, &doc.to_string())?;
     }
     if let Some(doc) = config_doc.as_mut() {
         rewrite_config_secrets(doc);
-        backup_and_write(&config_path, &doc.to_string())?;
+        write_config_secure(&config_path, &doc.to_string())?;
     }
 
-    println!(
-        "encrypted {} secret(s) into {}",
-        found.len(),
-        vault_path.display()
-    );
-    for f in &found {
-        println!("  {} ({}) -> vault:{}", f.entry, f.file, f.entry);
+    if matches!(output_format, OutputFormat::Json) {
+        let items: Vec<_> = found
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "entry": f.entry,
+                    "file": f.file,
+                    "reference": format!("vault:{}", f.entry),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "encrypt",
+                "dry_run": false,
+                "vault_path": vault_path.display().to_string(),
+                "encrypted": items,
+            })
+        );
+    } else {
+        println!(
+            "encrypted {} secret(s) into {}",
+            found.len(),
+            vault_path.display()
+        );
+        for f in &found {
+            println!("  {} ({}) -> vault:{}", f.entry, f.file, f.entry);
+        }
     }
     Ok(0)
 }
@@ -214,7 +321,7 @@ fn read_doc(path: &Path) -> Result<Option<DocumentMut>> {
 /// an indirection reference.
 fn plaintext_at(table: &dyn TableLike, key: &str) -> Option<String> {
     let value = table.get(key)?.as_str()?;
-    (!is_reference(value)).then(|| value.to_string())
+    (!value.is_empty() && !is_reference(value)).then(|| value.to_string())
 }
 
 fn collect_server_secrets(doc: &DocumentMut, found: &mut Vec<Found>) {
@@ -222,14 +329,14 @@ fn collect_server_secrets(doc: &DocumentMut, found: &mut Vec<Found>) {
         return;
     };
     for (alias, entry) in servers.iter() {
-        if let Some(table) = entry.as_table_like() {
-            if let Some(plaintext) = plaintext_at(table, "password") {
-                found.push(Found {
-                    entry: format!("server.{alias}.password"),
-                    plaintext,
-                    file: "server.toml",
-                });
-            }
+        if let Some(table) = entry.as_table_like()
+            && let Some(plaintext) = plaintext_at(table, "password")
+        {
+            found.push(Found {
+                entry: format!("server.{alias}.password"),
+                plaintext,
+                file: "server.toml",
+            });
         }
     }
 }
@@ -246,7 +353,7 @@ fn rewrite_server_secrets(doc: &mut DocumentMut) {
         if entry
             .get("password")
             .and_then(Item::as_str)
-            .is_some_and(|v| !is_reference(v))
+            .is_some_and(|v| !v.is_empty() && !is_reference(v))
         {
             set_str_preserving_decor(entry, "password", &format!("vault:server.{alias}.password"));
         }
@@ -254,6 +361,21 @@ fn rewrite_server_secrets(doc: &mut DocumentMut) {
 }
 
 fn collect_config_secrets(doc: &DocumentMut, found: &mut Vec<Found>) {
+    // [server.remote].bootstrap_token
+    if let Some(remote) = doc
+        .get("server")
+        .and_then(Item::as_table)
+        .and_then(|s| s.get("remote"))
+        .and_then(Item::as_table)
+        && let Some(plaintext) = plaintext_at(remote, "bootstrap_token")
+    {
+        found.push(Found {
+            entry: "server.remote.bootstrap_token".to_string(),
+            plaintext,
+            file: "config.toml",
+        });
+    }
+
     // review.api_key
     if let Some(review) = doc.get("review").and_then(Item::as_table) {
         if let Some(plaintext) = plaintext_at(review, "api_key") {
@@ -289,37 +411,53 @@ fn collect_config_secrets(doc: &DocumentMut, found: &mut Vec<Found>) {
                 });
             }
             // totp uses an empty string to mean "no MFA"; skip empties.
-            if let Some(value) = gw.get("totp_secret_base32").and_then(Item::as_str) {
-                if !value.is_empty() && !is_reference(value) {
-                    found.push(Found {
-                        entry: format!("gateway.{name}.totp"),
-                        plaintext: value.to_string(),
-                        file: "config.toml",
-                    });
-                }
+            if let Some(plaintext) = plaintext_at(gw, "totp_secret_base32") {
+                found.push(Found {
+                    entry: format!("gateway.{name}.totp"),
+                    plaintext,
+                    file: "config.toml",
+                });
             }
         }
     }
 }
 
 fn rewrite_config_secrets(doc: &mut DocumentMut) {
+    if let Some(remote) = doc
+        .get_mut("server")
+        .and_then(Item::as_table_mut)
+        .and_then(|s| s.get_mut("remote"))
+        .and_then(Item::as_table_mut)
+        && let Some(value) = remote.get("bootstrap_token").and_then(Item::as_str)
+        && !value.is_empty()
+        && !is_reference(value)
+    {
+        set_str_preserving_decor(
+            remote,
+            "bootstrap_token",
+            "vault:server.remote.bootstrap_token",
+        );
+    }
+
     if let Some(review) = doc.get_mut("review").and_then(Item::as_table_mut) {
-        if let Some(value) = review.get("api_key").and_then(Item::as_str) {
-            if !is_reference(value) {
-                set_str_preserving_decor(review, "api_key", "vault:review.api_key");
-            }
+        if let Some(value) = review.get("api_key").and_then(Item::as_str)
+            && !value.is_empty()
+            && !is_reference(value)
+        {
+            set_str_preserving_decor(review, "api_key", "vault:review.api_key");
         }
         if let Some(headers) = review.get_mut("headers").and_then(Item::as_table_mut) {
             let keys: Vec<String> = headers.iter().map(|(k, _)| k.to_string()).collect();
             for header in keys {
-                if let Some(value) = headers.get(&header).and_then(Item::as_str) {
-                    if !is_reference(value) {
-                        set_str_preserving_decor(
-                            headers,
-                            &header,
-                            &format!("vault:review.header.{header}"),
-                        );
-                    }
+                if let Some(value) = headers.get(&header).and_then(Item::as_str)
+                    && !value.is_empty()
+                    && !is_reference(value)
+                {
+                    set_str_preserving_decor(
+                        headers,
+                        &header,
+                        &format!("vault:review.header.{header}"),
+                    );
                 }
             }
         }
@@ -335,23 +473,21 @@ fn rewrite_config_secrets(doc: &mut DocumentMut) {
                 .and_then(Item::as_str)
                 .unwrap_or("unnamed")
                 .to_string();
-            if let Some(value) = gw.get("password").and_then(Item::as_str) {
-                if !is_reference(value) {
-                    set_str_preserving_decor(
-                        gw,
-                        "password",
-                        &format!("vault:gateway.{name}.password"),
-                    );
-                }
+            if let Some(value) = gw.get("password").and_then(Item::as_str)
+                && !value.is_empty()
+                && !is_reference(value)
+            {
+                set_str_preserving_decor(gw, "password", &format!("vault:gateway.{name}.password"));
             }
-            if let Some(value) = gw.get("totp_secret_base32").and_then(Item::as_str) {
-                if !value.is_empty() && !is_reference(value) {
-                    set_str_preserving_decor(
-                        gw,
-                        "totp_secret_base32",
-                        &format!("vault:gateway.{name}.totp"),
-                    );
-                }
+            if let Some(value) = gw.get("totp_secret_base32").and_then(Item::as_str)
+                && !value.is_empty()
+                && !is_reference(value)
+            {
+                set_str_preserving_decor(
+                    gw,
+                    "totp_secret_base32",
+                    &format!("vault:gateway.{name}.totp"),
+                );
             }
         }
     }
@@ -373,46 +509,49 @@ fn set_str_preserving_decor(table: &mut dyn TableLike, key: &str, new_value: &st
     *item = Item::Value(new);
 }
 
-/// Back up `path` to `path.bak`, then atomically write `contents` with the
-/// original file's permissions preserved.
-fn backup_and_write(path: &Path, contents: &str) -> Result<()> {
-    let backup = path.with_extension(format!(
-        "{}bak",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("{e}."))
-            .unwrap_or_default()
-    ));
-    std::fs::copy(path, &backup).with_context(|| {
-        format!(
-            "failed to back up {} to {}",
-            path.display(),
-            backup.display()
-        )
-    })?;
-
-    let dir = path
-        .parent()
-        .ok_or_else(|| anyhow!("config path has no parent directory"))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config")
-    ));
-    std::fs::write(&tmp, contents).with_context(|| format!("failed to write {}", tmp.display()))?;
-    copy_permissions(path, &tmp);
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    println!("backed up {} -> {}", path.display(), backup.display());
-    Ok(())
+/// Atomically replace `path` using owner-only secure temporary file creation.
+fn write_config_secure(path: &Path, contents: &str) -> Result<()> {
+    crate::secure_fs::atomic_write_secure(path, contents.as_bytes())
+        .with_context(|| format!("failed to atomically write {}", path.display()))
 }
 
-#[cfg(unix)]
-fn copy_permissions(from: &Path, to: &Path) {
-    if let Ok(meta) = std::fs::metadata(from) {
-        let _ = std::fs::set_permissions(to, meta.permissions());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_app_propagates_syntax_error_instead_of_defaulting() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg = dir.path().join("config.toml");
+        std::fs::write(&bad_cfg, "[server\ninvalid toml").unwrap();
+        assert!(load_app(Some(&bad_cfg)).is_err());
+    }
+
+    #[test]
+    fn collect_and_rewrite_encrypts_bootstrap_token_and_preserves_comments() {
+        let raw = r#"
+# Top comment
+[server.remote]
+enable = true
+bootstrap_token = "plain-bootstrap-secret" # inline comment
+
+[review]
+api_key = "sk-plain"
+"#;
+        let mut doc = raw.parse::<DocumentMut>().unwrap();
+        let mut found = Vec::new();
+        collect_config_secrets(&doc, &mut found);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].entry, "server.remote.bootstrap_token");
+        assert_eq!(found[0].plaintext, "plain-bootstrap-secret");
+        assert_eq!(found[1].entry, "review.api_key");
+
+        rewrite_config_secrets(&mut doc);
+        let rewritten = doc.to_string();
+        assert!(rewritten.contains("# Top comment"));
+        assert!(rewritten.contains("# inline comment"));
+        assert!(rewritten.contains("bootstrap_token = \"vault:server.remote.bootstrap_token\""));
+        assert!(rewritten.contains("api_key = \"vault:review.api_key\""));
+        assert!(!rewritten.contains("plain-bootstrap-secret"));
     }
 }
-
-#[cfg(not(unix))]
-fn copy_permissions(_from: &Path, _to: &Path) {}

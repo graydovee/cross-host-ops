@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::duration::{deserialize_duration, serialize_duration};
 use super::secret::Secret;
 use super::ssh::FallbackEntry;
 
@@ -36,6 +38,13 @@ pub enum GatewayValidationError {
 
     #[error("gateway '{name}' has empty required field '{field}'")]
     EmptyRequiredField { name: String, field: String },
+
+    #[error("gateway '{name}' has invalid field '{field}': {reason}")]
+    InvalidField {
+        name: String,
+        field: String,
+        reason: String,
+    },
 }
 
 /// Validates the `[[gateways]]` entries in the daemon configuration.
@@ -74,29 +83,91 @@ pub fn validate_gateways(gateways: &[GatewayConfig]) -> Result<(), GatewayValida
         }
         seen.insert(name, entry.gateway_kind());
 
-        // Kind-specific required field validation
+        // Kind-specific required field and value validation
         match entry {
             GatewayConfig::Xhod(c) => {
-                if c.address.is_empty() {
+                if c.address.trim().is_empty() {
                     return Err(GatewayValidationError::EmptyRequiredField {
                         name: c.name.clone(),
                         field: "address".to_string(),
                     });
                 }
+                let defaults = crate::types::AddressDefaults {
+                    user: "xho".to_string(),
+                    port: 12222,
+                };
+                match crate::types::RemoteAddress::parse(&c.address, &defaults) {
+                    Ok(parsed) => {
+                        if parsed.port == 0 {
+                            return Err(GatewayValidationError::InvalidField {
+                                name: c.name.clone(),
+                                field: "address".to_string(),
+                                reason: "port must be greater than 0".to_string(),
+                            });
+                        }
+                        if parsed.host.chars().any(char::is_whitespace) {
+                            return Err(GatewayValidationError::InvalidField {
+                                name: c.name.clone(),
+                                field: "address".to_string(),
+                                reason: "host must not contain whitespace".to_string(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        return Err(GatewayValidationError::InvalidField {
+                            name: c.name.clone(),
+                            field: "address".to_string(),
+                            reason: err.to_string(),
+                        });
+                    }
+                }
             }
             GatewayConfig::Jumpserver(c) => {
-                if c.host.is_empty() {
+                if c.host.trim().is_empty() {
                     return Err(GatewayValidationError::EmptyRequiredField {
                         name: c.name.clone(),
                         field: "host".to_string(),
                     });
                 }
+                if c.user.trim().is_empty() {
+                    return Err(GatewayValidationError::EmptyRequiredField {
+                        name: c.name.clone(),
+                        field: "user".to_string(),
+                    });
+                }
+                if c.totp_period == 0 {
+                    return Err(GatewayValidationError::InvalidField {
+                        name: c.name.clone(),
+                        field: "totp_period".to_string(),
+                        reason: "must be greater than 0".to_string(),
+                    });
+                }
+                if c.totp_digits == 0 {
+                    return Err(GatewayValidationError::InvalidField {
+                        name: c.name.clone(),
+                        field: "totp_digits".to_string(),
+                        reason: "must be greater than 0".to_string(),
+                    });
+                }
+                if c.session_idle_timeout.is_zero() {
+                    return Err(GatewayValidationError::InvalidField {
+                        name: c.name.clone(),
+                        field: "session_idle_timeout".to_string(),
+                        reason: "must be greater than 0".to_string(),
+                    });
+                }
             }
             GatewayConfig::Direct(c) => {
-                if c.host.is_empty() {
+                if c.host.trim().is_empty() {
                     return Err(GatewayValidationError::EmptyRequiredField {
                         name: c.name.clone(),
                         field: "host".to_string(),
+                    });
+                }
+                if c.user.trim().is_empty() {
+                    return Err(GatewayValidationError::EmptyRequiredField {
+                        name: c.name.clone(),
+                        field: "user".to_string(),
                     });
                 }
             }
@@ -195,7 +266,7 @@ pub struct XhodGatewayConfig {
     pub known_hosts_path: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct JumpserverGatewayConfig {
     pub name: String,
     pub host: String,
@@ -224,7 +295,11 @@ pub struct JumpserverGatewayConfig {
     /// Per-shell idle timeout. A cached shell unused for this duration is
     /// pruned by the reaper. The SSH keepalive keeps the connection alive
     /// while cached. Default: 5 minutes.
-    #[serde(default = "default_session_idle_timeout")]
+    #[serde(
+        default = "default_session_idle_timeout",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "serialize_duration"
+    )]
     pub session_idle_timeout: Duration,
     /// Suppress shell history on the target after navigation. When true
     /// (default), xho sends `HISTFILE=/dev/null; HISTSIZE=0; ...` once per
@@ -234,6 +309,34 @@ pub struct JumpserverGatewayConfig {
     /// doesn't write history without a TTY.
     #[serde(default = "default_suppress_history")]
     pub suppress_history: bool,
+}
+
+impl fmt::Debug for JumpserverGatewayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let totp_display = if self.totp_secret_base32.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("JumpserverGatewayConfig")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("identity_file", &self.identity_file)
+            .field("known_hosts_path", &self.known_hosts_path)
+            .field(
+                "pubkey_accepted_algorithms",
+                &self.pubkey_accepted_algorithms,
+            )
+            .field("totp_secret_base32", &totp_display)
+            .field("totp_digits", &self.totp_digits)
+            .field("totp_period", &self.totp_period)
+            .field("max_cached_sessions", &self.max_cached_sessions)
+            .field("session_idle_timeout", &self.session_idle_timeout)
+            .field("suppress_history", &self.suppress_history)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -249,4 +352,101 @@ pub struct DirectGatewayConfig {
     pub password: Option<Secret>,
     #[serde(default)]
     pub known_hosts_path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jumpserver_session_idle_timeout_parses_duration_string() {
+        let cfg: GatewayConfig = toml::from_str(
+            r#"
+kind = "jumpserver"
+name = "corp"
+host = "bastion.example.com"
+user = "alice"
+session_idle_timeout = "5m"
+"#,
+        )
+        .expect("parse jumpserver gateway with duration string");
+        match cfg {
+            GatewayConfig::Jumpserver(js) => {
+                assert_eq!(js.session_idle_timeout, Duration::from_secs(300));
+                let encoded = toml::to_string(&GatewayConfig::Jumpserver(js)).unwrap();
+                assert!(encoded.contains("session_idle_timeout = \"300s\""));
+            }
+            _ => panic!("expected Jumpserver"),
+        }
+    }
+
+    #[test]
+    fn jumpserver_debug_redacts_totp_secret() {
+        let js: JumpserverGatewayConfig = toml::from_str(
+            r#"
+name = "corp"
+host = "bastion.example.com"
+user = "alice"
+totp_secret_base32 = "JBSWY3DPEHPK3PXP"
+"#,
+        )
+        .unwrap();
+        let rendered = format!("{js:?}");
+        assert!(!rendered.contains("JBSWY3DPEHPK3PXP"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn validate_gateways_rejects_invalid_fields() {
+        // Invalid Xhod address (bad port)
+        let bad_addr = vec![GatewayConfig::Xhod(XhodGatewayConfig {
+            name: "prod".into(),
+            address: "xho@host:notaport".into(),
+            identity_file: String::new(),
+            known_hosts_path: String::new(),
+        })];
+        assert!(matches!(
+            validate_gateways(&bad_addr),
+            Err(GatewayValidationError::InvalidField { field, .. }) if field == "address"
+        ));
+
+        // Direct empty user
+        let empty_direct_user = vec![GatewayConfig::Direct(DirectGatewayConfig {
+            name: "lab".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            user: " ".into(),
+            identity_file: String::new(),
+            password: None,
+            known_hosts_path: String::new(),
+        })];
+        assert!(matches!(
+            validate_gateways(&empty_direct_user),
+            Err(GatewayValidationError::EmptyRequiredField { field, .. }) if field == "user"
+        ));
+
+        // Jumpserver zero totp_period & zero session_idle_timeout
+        let mut js: JumpserverGatewayConfig = toml::from_str(
+            r#"
+name = "corp"
+host = "bastion.example.com"
+user = "alice"
+"#,
+        )
+        .unwrap();
+        assert!(validate_gateways(&[GatewayConfig::Jumpserver(js.clone())]).is_ok());
+
+        js.totp_period = 0;
+        assert!(matches!(
+            validate_gateways(&[GatewayConfig::Jumpserver(js.clone())]),
+            Err(GatewayValidationError::InvalidField { field, .. }) if field == "totp_period"
+        ));
+
+        js.totp_period = 30;
+        js.session_idle_timeout = Duration::ZERO;
+        assert!(matches!(
+            validate_gateways(&[GatewayConfig::Jumpserver(js)]),
+            Err(GatewayValidationError::InvalidField { field, .. }) if field == "session_idle_timeout"
+        ));
+    }
 }

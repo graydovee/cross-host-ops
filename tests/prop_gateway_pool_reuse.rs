@@ -107,18 +107,18 @@ impl PoolSim {
 #[derive(Clone, Debug)]
 enum PoolOp {
     /// Acquire (or create), use, return to pool.
-    AcquireUseReturn,
+    UseReturn,
     /// Acquire (or create), use, discard (simulate error path).
-    AcquireUseDiscard,
+    UseDiscard,
     /// Acquire (or create), kill connection, then return (broken conn returned).
-    AcquireKillReturn,
+    KillReturn,
 }
 
 fn pool_op_strategy() -> impl Strategy<Value = PoolOp> {
     prop_oneof![
-        7 => Just(PoolOp::AcquireUseReturn),
-        2 => Just(PoolOp::AcquireUseDiscard),
-        1 => Just(PoolOp::AcquireKillReturn),
+        7 => Just(PoolOp::UseReturn),
+        2 => Just(PoolOp::UseDiscard),
+        1 => Just(PoolOp::KillReturn),
     ]
 }
 
@@ -154,7 +154,7 @@ proptest! {
             let created_before = pool.total_created();
 
             match op {
-                PoolOp::AcquireUseReturn => {
+                PoolOp::UseReturn => {
                     let conn = if let Some(existing) = pool.acquire() {
                         // INVARIANT: reused idle connection, no new creation
                         prop_assert_eq!(
@@ -168,7 +168,7 @@ proptest! {
                     };
                     pool.return_connection(conn);
                 }
-                PoolOp::AcquireUseDiscard => {
+                PoolOp::UseDiscard => {
                     let _conn = if let Some(existing) = pool.acquire() {
                         existing
                     } else {
@@ -176,7 +176,7 @@ proptest! {
                     };
                     // Discard — not returned to pool (simulates error path)
                 }
-                PoolOp::AcquireKillReturn => {
+                PoolOp::KillReturn => {
                     let conn = if let Some(existing) = pool.acquire() {
                         existing
                     } else {

@@ -23,11 +23,11 @@ use xho::protocol::rpc;
 // Property 4: Window Resize Propagation — arbitrary valid sizes
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 6.1, 6.2**
-///
-/// For any valid terminal size (cols in 1..=500, rows in 1..=200), a
-/// WindowResize message round-trips through prost serialization/deserialization
-/// preserving the exact dimensions.
+// Validates: Requirements 6.1, 6.2
+//
+// For any valid terminal size (cols in 1..=500, rows in 1..=200), a
+// WindowResize message round-trips through prost serialization/deserialization
+// preserving the exact dimensions.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, .. ProptestConfig::default() })]
 
@@ -151,11 +151,11 @@ fn window_resize_maximum_reasonable_sizes() {
 // Property 4: Window Resize Propagation — StartRequest initial dimensions
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 6.1, 6.2**
-///
-/// Initial terminal dimensions in StartRequest (term_cols, term_rows) are
-/// preserved through serialization round-trip, ensuring the initial PTY
-/// allocation uses the correct client dimensions.
+// Validates: Requirements 6.1, 6.2
+//
+// Initial terminal dimensions in StartRequest (term_cols, term_rows) are
+// preserved through serialization round-trip, ensuring the initial PTY
+// allocation uses the correct client dimensions.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, .. ProptestConfig::default() })]
 
@@ -226,10 +226,10 @@ proptest! {
 // Property 4: Window Resize Propagation — multiple resize events ordering
 // ---------------------------------------------------------------------------
 
-/// **Validates: Requirements 6.1, 6.2**
-///
-/// When multiple WindowResize messages are sent in sequence (simulating rapid
-/// SIGWINCH events), each message independently preserves its dimensions.
+// Validates: Requirements 6.1, 6.2
+//
+// When multiple WindowResize messages are sent in sequence (simulating rapid
+// SIGWINCH events), each message independently preserves its dimensions.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 50, .. ProptestConfig::default() })]
 

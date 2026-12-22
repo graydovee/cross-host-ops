@@ -38,6 +38,7 @@ fn vault_secret_resolves_on_connection_path() {
         identity_file: None,
         password: Some(Secret::vault("server.db.password")),
         shell: None,
+        os: None,
     };
     let defaults = ServerDefaults::default();
 

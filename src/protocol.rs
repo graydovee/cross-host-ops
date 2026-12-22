@@ -257,51 +257,6 @@ pub fn copy_frame_to_rpc(frame: CopyFrame) -> rpc::CopyFrame {
     rpc::CopyFrame { frame: Some(frame) }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copy_resume_entries_round_trip() {
-        let mut spec = crate::types::CopySpec {
-            direction: crate::types::CopyDirection::Download,
-            remote_path: "/tmp/x".into(),
-            recursive: false,
-            source_name: "x".into(),
-            upload_rx: None,
-            download_tx: None,
-            resume: Vec::new(),
-        };
-        let entries = vec![crate::types::ResumeEntry {
-            relative_path: "x".into(),
-            offset: 4096,
-            size: 1 << 20,
-            mtime: 1234567,
-            partial_sha256: "ab".repeat(32),
-        }];
-        let request = match copy_spec_to_rpc("t".into(), &spec, 0, &entries)
-            .request
-            .unwrap()
-        {
-            rpc::copy_request::Request::Start(start) => start,
-            other => panic!("unexpected request: {other:?}"),
-        };
-        assert_eq!(request.resume.len(), 1);
-        spec.resume = Vec::new();
-        let (_, parsed, _) = copy_spec_from_rpc(request).unwrap();
-        assert_eq!(parsed.resume, entries);
-    }
-
-    #[test]
-    fn flag_intent_round_trips_through_rpc_enum() {
-        for intent in [FlagIntent::Default, FlagIntent::Enable, FlagIntent::Disable] {
-            let rpc_intent = rpc::FlagIntent::from(intent);
-            let decoded = FlagIntent::from(rpc_intent);
-            assert_eq!(decoded, intent);
-        }
-    }
-}
-
 pub fn copy_frame_from_rpc(frame: rpc::CopyFrame) -> Result<CopyFrame> {
     use rpc::copy_frame::Frame;
     match frame.frame.ok_or_else(|| anyhow!("empty copy frame"))? {
@@ -462,22 +417,49 @@ pub fn error_response_value(message: String) -> rpc::ErrorResponse {
     }
 }
 
+/// Convert a structured [`crate::daemon::gateway::ErrorKind`] directly to the
+/// RPC [`rpc::ErrorKind`] without re-parsing text.
+pub fn error_kind_from_gateway(kind: crate::daemon::gateway::ErrorKind) -> rpc::ErrorKind {
+    match kind {
+        crate::daemon::gateway::ErrorKind::Resolution => rpc::ErrorKind::Resolution,
+        crate::daemon::gateway::ErrorKind::Transport => rpc::ErrorKind::Transport,
+        crate::daemon::gateway::ErrorKind::Execution => rpc::ErrorKind::Execution,
+        crate::daemon::gateway::ErrorKind::Unsupported => rpc::ErrorKind::Unsupported,
+        crate::daemon::gateway::ErrorKind::HostKey => rpc::ErrorKind::Authorization,
+    }
+}
+
+/// Classify a daemon error message into an [`rpc::ErrorKind`].
+///
+/// Explicit bracketed tags emitted by `GatewayError` / `session::unsupported`
+/// (`[host key]`, `[resolution]`, `[unsupported]`, `[execution]`, `[transport]`)
+/// ALWAYS take priority over free-text heuristics so an `[execution]` error
+/// whose payload mentions `"not found"` or `"connection"` is never misclassified
+/// as `Resolution` (exit 127) or `Transport`.
 pub fn error_kind_from_message(message: &str) -> rpc::ErrorKind {
     let lower = message.to_ascii_lowercase();
+    // Phase 1: structured bracketed tags take unconditional precedence.
     if lower.contains("[host key]") {
         rpc::ErrorKind::Authorization
-    } else if lower.contains("[resolution]") || lower.contains("not found") {
+    } else if lower.contains("[resolution]") {
         rpc::ErrorKind::Resolution
-    } else if lower.contains("[transport]") || lower.contains("connection") {
+    } else if lower.contains("[unsupported]") {
+        rpc::ErrorKind::Unsupported
+    } else if lower.contains("[execution]") {
+        rpc::ErrorKind::Execution
+    } else if lower.contains("[transport]") {
         rpc::ErrorKind::Transport
-    } else if lower.contains("[unsupported]") || lower.contains("no route") {
+    } else if lower.contains("not found") {
+        // Phase 2: fallback heuristics only for untagged messages.
+        rpc::ErrorKind::Resolution
+    } else if lower.contains("connection") {
+        rpc::ErrorKind::Transport
+    } else if lower.contains("no route") {
         rpc::ErrorKind::Unsupported
     } else if lower.contains("permission denied") || lower.contains("authorization") {
         rpc::ErrorKind::Authorization
     } else if lower.contains("timed out") || lower.contains("timeout") {
         rpc::ErrorKind::Timeout
-    } else if lower.contains("[execution]") {
-        rpc::ErrorKind::Execution
     } else {
         rpc::ErrorKind::Internal
     }
@@ -801,6 +783,39 @@ mod host_key_classification_tests {
     }
 
     #[test]
+    fn explicit_bracketed_tags_override_keyword_heuristics() {
+        assert_eq!(
+            error_kind_from_message("[execution] remote file /tmp/missing not found"),
+            rpc::ErrorKind::Execution
+        );
+        assert_eq!(
+            error_kind_from_message("[execution] upstream connection refused by app"),
+            rpc::ErrorKind::Execution
+        );
+        assert_eq!(
+            error_kind_from_message("[unsupported] unsupported operation for this transport: sftp"),
+            rpc::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            error_kind_from_message("[resolution] target 'web01' not found"),
+            rpc::ErrorKind::Resolution
+        );
+        assert_eq!(
+            error_kind_from_message("[transport] timed out waiting for ssh handshake"),
+            rpc::ErrorKind::Transport
+        );
+        // Untagged messages still use fallback heuristics.
+        assert_eq!(
+            error_kind_from_message("target 'ghost' not found"),
+            rpc::ErrorKind::Resolution
+        );
+        assert_eq!(
+            error_kind_from_message("operation timed out after 30s"),
+            rpc::ErrorKind::Timeout
+        );
+    }
+
+    #[test]
     fn trust_state_round_trips_through_rpc() {
         for state in [
             TrustState::Known,
@@ -823,6 +838,46 @@ mod host_key_classification_tests {
             assert_eq!(round_tripped.host, "h");
             assert_eq!(round_tripped.port, 2222);
             assert_eq!(round_tripped.fingerprint, "SHA256:f");
+        }
+    }
+
+    #[test]
+    fn copy_resume_entries_round_trip() {
+        let mut spec = crate::types::CopySpec {
+            direction: crate::types::CopyDirection::Download,
+            remote_path: "/tmp/x".into(),
+            recursive: false,
+            source_name: "x".into(),
+            upload_rx: None,
+            download_tx: None,
+            resume: Vec::new(),
+        };
+        let entries = vec![crate::types::ResumeEntry {
+            relative_path: "x".into(),
+            offset: 4096,
+            size: 1 << 20,
+            mtime: 1234567,
+            partial_sha256: "ab".repeat(32),
+        }];
+        let request = match copy_spec_to_rpc("t".into(), &spec, 0, &entries)
+            .request
+            .unwrap()
+        {
+            rpc::copy_request::Request::Start(start) => start,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        assert_eq!(request.resume.len(), 1);
+        spec.resume = Vec::new();
+        let (_, parsed, _) = copy_spec_from_rpc(request).unwrap();
+        assert_eq!(parsed.resume, entries);
+    }
+
+    #[test]
+    fn flag_intent_round_trips_through_rpc_enum() {
+        for intent in [FlagIntent::Default, FlagIntent::Enable, FlagIntent::Disable] {
+            let rpc_intent = rpc::FlagIntent::from(intent);
+            let decoded = FlagIntent::from(rpc_intent);
+            assert_eq!(decoded, intent);
         }
     }
 }

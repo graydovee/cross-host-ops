@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
 
@@ -23,9 +22,6 @@ use tower::service_fn;
 
 /// The buffer size for the in-process duplex channel (1 MB).
 const DUPLEX_BUFFER_SIZE: usize = 1024 * 1024;
-
-/// Counter for generating unique tempdir names.
-static HARNESS_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Represents the direction of a copy operation for the harness helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +42,8 @@ pub enum HarnessCopyDirection {
 /// ops against directly.
 #[allow(dead_code)]
 pub struct TestHarness {
+    /// Owned root tempdir (automatically cleaned on drop).
+    _root_guard: tempfile::TempDir,
     /// gRPC client connected to the "local daemon" service.
     pub local_client: XhoRpcClient<Channel>,
     /// gRPC client connected to the "remote daemon" service (for direct testing).
@@ -70,13 +68,17 @@ impl TestHarness {
     ///
     /// The remote daemon has a single stub target `stub-target` at 127.0.0.1:22.
     pub async fn new() -> Self {
+        let dummy_key = std::env::temp_dir()
+            .join("xho-harness-dummy-key")
+            .display()
+            .to_string();
         Self::with_servers(vec![ServerEntry {
             alias: "stub-target".to_string(),
             host: "127.0.0.1".to_string(),
             port: 22,
             user: "testuser".to_string(),
             auth: DirectAuth::Key {
-                identity_file: "/dev/null".to_string(),
+                identity_file: dummy_key,
             },
         }])
         .await
@@ -84,8 +86,11 @@ impl TestHarness {
 
     /// Create a new test harness with the given server entries on the remote daemon.
     pub async fn with_servers(remote_servers: Vec<ServerEntry>) -> Self {
-        let id = HARNESS_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("xho-harness-{}-{}", std::process::id(), id));
+        let root_guard = tempfile::Builder::new()
+            .prefix("xho-harness-")
+            .tempdir()
+            .expect("failed to create harness root tempdir");
+        let base = root_guard.path();
 
         // Create tempdirs for filesystem operations
         let local_tempdir = base.join("local-fs");
@@ -155,6 +160,7 @@ impl TestHarness {
         let local_client = connect_client_via_duplex(local_client_io).await;
 
         Self {
+            _root_guard: root_guard,
             local_client,
             remote_client,
             local_tempdir,
@@ -308,7 +314,9 @@ impl TestHarness {
     /// Generate a fresh file path in the local tempdir.
     /// The file does not exist yet; the caller is responsible for creating it.
     pub fn fresh_local_path(&self) -> PathBuf {
-        let id = HARNESS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.local_tempdir
             .join(format!("file-{}-{}", std::process::id(), id))
     }
@@ -338,14 +346,6 @@ impl TestHarness {
     /// Returns the path to the remote tempdir (end-target filesystem).
     pub fn remote_tempdir_path(&self) -> &Path {
         &self.remote_tempdir
-    }
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        // Best-effort cleanup of all tempdirs
-        let base = self.local_tempdir.parent().unwrap_or(Path::new("/tmp"));
-        let _ = fs::remove_dir_all(base);
     }
 }
 

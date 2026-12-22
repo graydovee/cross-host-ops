@@ -6,18 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use super::path::{default_client_config_path, expand_tilde};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
     pub local: LocalClientConfig,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            local: LocalClientConfig::default(),
-        }
-    }
 }
 
 impl ClientConfig {

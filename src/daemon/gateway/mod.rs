@@ -162,7 +162,7 @@ pub trait Gateway: Send + Sync {
         let sess = self.open_session(target).await?;
         let sftp = crate::daemon::session::sftp_copy::open_sftp(sess)
             .await
-            .map_err(|e| GatewayError::execution(anyhow!("{}", e)))?;
+            .map_err(classify_sftp_error)?;
         Ok(crate::daemon::session::sftp_copy::probe_upload_resume(&sftp, spec).await)
     }
 
@@ -381,6 +381,26 @@ fn classify_sftp_error(error: anyhow::Error) -> GatewayError {
     }
 }
 
+/// Classify an error from [`auth::trust_endpoint`] into the right [`ErrorKind`]:
+/// fingerprint mismatches are [`ErrorKind::HostKey`], local `known_hosts` I/O
+/// failures are [`ErrorKind::Execution`], and network/probe failures stay
+/// [`ErrorKind::Transport`].
+pub(crate) fn classify_trust_endpoint_error(error: anyhow::Error) -> GatewayError {
+    let msg = error.to_string().to_ascii_lowercase();
+    if msg.contains("fingerprint mismatch") {
+        GatewayError::host_key(error)
+    } else if msg.contains("known_hosts")
+        || msg.contains("failed to read")
+        || msg.contains("failed to write")
+        || msg.contains("failed to replace")
+        || msg.contains("failed to serialize public key")
+    {
+        GatewayError::execution(error)
+    } else {
+        GatewayError::transport(error)
+    }
+}
+
 /// Zero out the offsets of resume entries (a fresh transfer decision).
 pub(crate) fn fresh_resume_entries(
     entries: &[crate::types::ResumeEntry],
@@ -422,29 +442,25 @@ pub fn is_resolution_error(error: &anyhow::Error) -> bool {
     msg.contains("not found") || msg.contains("no match") || msg.contains("unknown target")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transport_user_message_includes_retry_hint() {
-        let error = GatewayError::transport(anyhow::anyhow!("channel closed"));
-        assert_eq!(
-            error.user_message(),
-            "[transport] channel closed; please retry the operation to open a fresh connection"
-        );
-    }
-
-    #[test]
-    fn non_transport_user_message_is_unchanged() {
-        let error = GatewayError::execution(anyhow::anyhow!("command failed"));
-        assert_eq!(error.user_message(), "[execution] command failed");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Gateway factory
 // ---------------------------------------------------------------------------
+
+/// Read the SSH config fields from the shared `AppConfig` lock without
+/// panicking inside a Tokio worker or silently falling back on transient
+/// reload contention.
+fn snapshot_ssh_config(config: &RwLock<crate::config::AppConfig>) -> crate::config::SshConfig {
+    for _ in 0..32 {
+        if let Ok(cfg) = config.try_read() {
+            return cfg.ssh.clone();
+        }
+        std::thread::yield_now();
+    }
+    tracing::warn!(
+        "config lock contended while building gateways; falling back to default SSH pool limits"
+    );
+    crate::config::SshConfig::default()
+}
 
 /// Construct all Gateways from the loaded configuration.
 /// Always creates one DirectGateway named "local".
@@ -457,25 +473,10 @@ pub fn build_gateways(
     auth_prompter: Arc<AuthPrompter>,
 ) -> Vec<(String, Arc<dyn Gateway>)> {
     let mut gateways: Vec<(String, Arc<dyn Gateway>)> = Vec::new();
-
-    let (max_connections_per_address, max_idle_time, keepalive_interval, ssh_known_hosts_path) =
-        match config.try_read() {
-            Ok(cfg) => (
-                cfg.ssh.max_connections_per_ip,
-                cfg.ssh.max_idle_time,
-                cfg.ssh.keepalive_interval,
-                cfg.ssh.known_hosts_path.clone(),
-            ),
-            Err(_) => {
-                let defaults = crate::config::SshConfig::default();
-                (
-                    defaults.max_connections_per_ip,
-                    defaults.max_idle_time,
-                    defaults.keepalive_interval,
-                    defaults.known_hosts_path,
-                )
-            }
-        };
+    let ssh_cfg = snapshot_ssh_config(&config);
+    let max_connections_per_address = ssh_cfg.max_connections_per_ip;
+    let max_idle_time = ssh_cfg.max_idle_time;
+    let keepalive_interval = ssh_cfg.keepalive_interval;
 
     gateways.push((
         "local".to_string(),
@@ -486,7 +487,7 @@ pub fn build_gateways(
             auth_prompter.clone(),
             max_connections_per_address,
             max_idle_time,
-            ssh_known_hosts_path,
+            String::new(),
         )),
     ));
 
@@ -523,4 +524,49 @@ pub fn build_gateways(
     }
 
     gateways
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_user_message_includes_retry_hint() {
+        let error = GatewayError::transport(anyhow::anyhow!("channel closed"));
+        assert_eq!(
+            error.user_message(),
+            "[transport] channel closed; please retry the operation to open a fresh connection"
+        );
+    }
+
+    #[test]
+    fn non_transport_user_message_is_unchanged() {
+        let error = GatewayError::execution(anyhow::anyhow!("command failed"));
+        assert_eq!(error.user_message(), "[execution] command failed");
+    }
+
+    #[test]
+    fn trust_endpoint_error_classification_separates_host_key_io_and_transport() {
+        assert_eq!(
+            classify_trust_endpoint_error(anyhow::anyhow!(
+                "host key fingerprint mismatch: expected SHA256:a, offered SHA256:b"
+            ))
+            .kind,
+            ErrorKind::HostKey
+        );
+        assert_eq!(
+            classify_trust_endpoint_error(anyhow::anyhow!(
+                "failed to write known_hosts: permission denied"
+            ))
+            .kind,
+            ErrorKind::Execution
+        );
+        assert_eq!(
+            classify_trust_endpoint_error(anyhow::anyhow!(
+                "timed out fetching host key from 10.0.0.1:22"
+            ))
+            .kind,
+            ErrorKind::Transport
+        );
+    }
 }

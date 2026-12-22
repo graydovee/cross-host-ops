@@ -311,10 +311,10 @@ impl<'a> Resolver<'a> {
 
         // Check by derived IP match.
         let ip = derive_target_ip(input);
-        if ip != input {
-            if let Some(route) = self.lookup_local_server_by_host(&ip) {
-                candidates.push(route);
-            }
+        if ip != input
+            && let Some(route) = self.lookup_local_server_by_host(&ip)
+        {
+            candidates.push(route);
         }
     }
 
@@ -404,10 +404,10 @@ impl<'a> Resolver<'a> {
         if let Some(status) = self.gateway_source_status(&exact_source) {
             return matches!(status, ServerListSourceStatus::Ok);
         }
-        if exact_source != jump_name {
-            if let Some(status) = self.gateway_source_status(jump_name) {
-                return matches!(status, ServerListSourceStatus::Ok);
-            }
+        if exact_source != jump_name
+            && let Some(status) = self.gateway_source_status(jump_name)
+        {
+            return matches!(status, ServerListSourceStatus::Ok);
         }
         false
     }
@@ -601,6 +601,7 @@ mod tests {
                     identity_file: Some("/tmp/test_key".to_string()),
                     password: None,
                     shell: None,
+                    os: None,
                 },
             );
         }

@@ -17,7 +17,7 @@ pub enum OutputFormat {
     about = "Cross Host Ops command runner with a local or remote daemon",
     version = option_env!("XHO_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
 )]
-pub struct ArunCli {
+pub struct XhoCli {
     /// Output format: text (default) or json (NDJSON).
     #[arg(long = "output", default_value = "text")]
     pub output_format: OutputFormat,
@@ -27,11 +27,11 @@ pub struct ArunCli {
     pub yes: bool,
 
     #[command(subcommand)]
-    pub command: ArunCommand,
+    pub command: XhoCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ArunCommand {
+pub enum XhoCommand {
     #[command(
         about = "Execute a remote command: xho exec <TARGET> [--] <CMD> [ARGS...]",
         long_about = "Execute a remote command on the target host.\n\n\
@@ -297,10 +297,10 @@ mod tests {
     #[test]
     fn cp_quiet_short_flag_parses() {
         let parsed =
-            ArunCli::try_parse_from(["xho", "cp", "-q", "local.txt", "host1:/tmp/local.txt"])
+            XhoCli::try_parse_from(["xho", "cp", "-q", "local.txt", "host1:/tmp/local.txt"])
                 .unwrap();
         match parsed.command {
-            ArunCommand::Cp {
+            XhoCommand::Cp {
                 quiet,
                 source,
                 dest,
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn cp_quiet_long_flag_parses_with_recursive_and_timeout() {
-        let parsed = ArunCli::try_parse_from([
+        let parsed = XhoCli::try_parse_from([
             "xho",
             "cp",
             "--quiet",
@@ -328,10 +328,10 @@ mod tests {
         ])
         .unwrap();
         match parsed.command {
-            ArunCommand::Cp {
+            XhoCommand::Cp {
                 quiet,
                 recursive,
-                resume,
+                resume: _,
                 timeout,
                 source,
                 dest,
@@ -357,9 +357,9 @@ mod tests {
             let mut args = vec!["xho".to_string(), "exec".to_string(), target.to_string(), "--".to_string()];
             args.extend(argv.clone());
 
-            let parsed = ArunCli::try_parse_from(&args).unwrap();
+            let parsed = XhoCli::try_parse_from(&args).unwrap();
             match parsed.command {
-                ArunCommand::Exec { target: parsed_target, cmd, .. } => {
+                XhoCommand::Exec { target: parsed_target, cmd, .. } => {
                     prop_assert_eq!(&parsed_target, target);
                     prop_assert_eq!(&cmd, &argv);
                 }

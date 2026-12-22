@@ -7,10 +7,14 @@
 // discarded and re-established on the next operation.
 //
 // Both `open_session` and `open_exec_session` build a `TunneledSession` that
-// drives the remote daemon's `OpenSession` RPC; the remote xhod recursively
+// drives the remote daemon's `OpenSession` RPC while holding the client
+// `SingletonLease` and an invalidation callback; the remote xhod recursively
 // opens its own `TargetSession` to the end machine, so multi-hop is uniform.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -18,29 +22,81 @@ use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use russh::ChannelStream;
 use russh::client;
-use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing::{debug, info};
+use zeroize::Zeroizing;
 
-use crate::config::{AppConfig, HostKeyPolicy};
+use crate::config::AppConfig;
 use crate::daemon::connection_manager::{ManagedSingleton, SingletonLease};
 use crate::daemon::rpc::prefix_source;
 use crate::daemon::session::TargetSession;
 use crate::daemon::session::tunnel::TunneledSession;
 use crate::daemon::ssh_server::remote_subsystem_name;
+use crate::daemon::ssh_transport::{
+    SshConnectOptions, authenticate_password_timeout, authenticate_publickey_timeout, connect_ssh,
+    open_session_channel_timeout, request_subsystem_timeout,
+};
 use crate::protocol::{self, ServerListRow, rpc};
 use crate::types::ServerListSource;
 
 use super::auth::{
-    AuthPrompter, ClientHandler, EndpointTrustRequest, SharedHostKeyRejection,
+    AuthPrompter, EndpointTrustRequest, HostKeyRejection, SharedHostKeyRejection,
     new_shared_rejection, normalize_paths, parse_remote_target, trust_endpoint,
 };
-use super::{Capabilities, ErrorKind, Gateway, GatewayError, GatewayKind};
+use super::{
+    Capabilities, ErrorKind, Gateway, GatewayError, GatewayKind, classify_trust_endpoint_error,
+};
 
 type XhoRpcClient = rpc::xho_rpc_client::XhoRpcClient<Channel>;
-type XhoRpcStream = TokioIo<ChannelStream<client::Msg>>;
+type XhoRpcStream = TokioIo<SshRpcStream>;
+
+/// Wraps the SSH `xho-rpc` channel stream together with the underlying SSH
+/// transport's cancellation token. When tonic closes or drops the HTTP/2
+/// transport (e.g. on reconnect, invalidation, or idle prune), dropping this
+/// wrapper immediately cancels the SSH transport so no background `russh` task
+/// or TCP socket leaks.
+struct SshRpcStream {
+    stream: ChannelStream<client::Msg>,
+    cancel: CancellationToken,
+}
+
+impl Drop for SshRpcStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl AsyncRead for SshRpcStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SshRpcStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone)]
 struct XhodConnectorConfig {
@@ -48,9 +104,10 @@ struct XhodConnectorConfig {
     address: String,
     identity_file: String,
     known_hosts_path: String,
-    host_key_policy: HostKeyPolicy,
     auth_prompter: Arc<AuthPrompter>,
-    keepalive_interval: Duration,
+    /// Shared daemon config read fresh on every connect/reconnect so SIGHUP
+    /// updates to host-key policy, timeouts, and keepalive take effect immediately.
+    config: Arc<RwLock<AppConfig>>,
     rejection: SharedHostKeyRejection,
 }
 
@@ -65,12 +122,13 @@ pub struct XhodGateway {
     known_hosts_path: String,
     auth_prompter: Arc<AuthPrompter>,
     max_idle_time: Duration,
+    #[allow(dead_code)]
     keepalive_interval: Duration,
-    /// Shared daemon configuration, read per connection attempt so the
-    /// host-key policy follows config reloads.
+    /// Shared daemon configuration, read per connection attempt so reloads
+    /// apply to subsequent connects and tonic reconnects.
     config: Arc<RwLock<AppConfig>>,
     /// Single shared gRPC client (lazily connected).
-    client: ManagedSingleton<XhoRpcClient>,
+    client: Arc<ManagedSingleton<XhoRpcClient>>,
 }
 
 impl XhodGateway {
@@ -95,7 +153,7 @@ impl XhodGateway {
             max_idle_time,
             keepalive_interval,
             config,
-            client: ManagedSingleton::new(),
+            client: Arc::new(ManagedSingleton::new()),
         }
     }
 
@@ -117,33 +175,47 @@ impl XhodGateway {
         unreachable!("xhod client checkout loop is bounded")
     }
 
-    /// Get a cloned gRPC client, used to construct a `TunneledSession`.
-    async fn client(&self) -> Result<XhoRpcClient, GatewayError> {
-        let lease = self.ensure_client().await?;
-        Ok((*lease.resource()).clone())
+    fn make_invalidate_hook(&self, generation: u64) -> Box<dyn FnOnce() + Send> {
+        let client = self.client.clone();
+        let gateway_name = self.gateway_name.clone();
+        Box::new(move || {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    if client.invalidate_generation(generation).await {
+                        debug!(
+                            gateway = %gateway_name,
+                            generation = %generation,
+                            "discarded xhod gRPC client after session transport error"
+                        );
+                    }
+                });
+            }
+        })
     }
 
-    async fn connector_config(&self) -> XhodConnectorConfig {
-        let host_key_policy = self.config.read().await.ssh.host_key_policy;
+    fn connector_config(&self) -> XhodConnectorConfig {
         XhodConnectorConfig {
             gateway_name: self.gateway_name.clone(),
             address: self.address.clone(),
             identity_file: self.identity_file.clone(),
             known_hosts_path: self.known_hosts_path.clone(),
-            host_key_policy,
             auth_prompter: self.auth_prompter.clone(),
-            keepalive_interval: self.keepalive_interval,
+            config: self.config.clone(),
             rejection: new_shared_rejection(),
         }
     }
 
     /// Create a tonic gRPC client. The connector opens a fresh SSH `xho-rpc`
-    /// subsystem every time tonic needs a new underlying transport.
+    /// subsystem every time tonic needs a new underlying transport, reading the
+    /// latest `AppConfig` on each attempt.
     async fn connect_client(&self) -> Result<XhoRpcClient, GatewayError> {
-        let connector_config = Arc::new(self.connector_config().await);
-        let keepalive_interval = connector_config.keepalive_interval;
+        let connector_config = Arc::new(self.connector_config());
+        let keepalive_interval = self.config.read().await.ssh.keepalive_interval;
         let rejection = connector_config.rejection.clone();
 
+        // Each SSH phase inside `open_rpc_stream` is bounded by
+        // `AppConfig::ssh.connect_timeout`; avoid putting a short global
+        // wrapper timeout here that would abort interactive password prompts.
         let endpoint = Endpoint::from_static("http://[::]:50051")
             // h2-level liveness: without this, a silently dead SSH transport
             // leaves in-flight OpenSession streams parked forever (the user's
@@ -151,16 +223,19 @@ impl XhodGateway {
             // notices the death until russh's slow keepalives fire.
             .http2_keep_alive_interval(keepalive_interval)
             .keep_alive_while_idle(true)
-            .keep_alive_timeout(keepalive_interval * 2)
-            .connect_timeout(std::time::Duration::from_secs(10));
+            .keep_alive_timeout(keepalive_interval * 2);
         let tonic_channel: Channel = endpoint
             .connect_with_connector(service_fn(move |_: Uri| {
                 let connector_config = connector_config.clone();
                 async move { Self::open_rpc_stream(connector_config).await }
             }))
             .await
-            .map_err(
-                |e| match rejection.lock().expect("host key mutex poisoned").take() {
+            .map_err(|e| {
+                match rejection
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
                     Some(rejection) => GatewayError::host_key(anyhow!(
                         rejection
                             .user_message(Some(&format!("xho host trust {}", self.gateway_name)))
@@ -170,39 +245,35 @@ impl XhodGateway {
                         self.gateway_name,
                         e
                     )),
-                },
-            )?;
+                }
+            })?;
 
         info!(gateway = %self.gateway_name, "gRPC-over-SSH channel established");
         Ok(rpc::xho_rpc_client::XhoRpcClient::new(tonic_channel))
     }
 
-    async fn open_rpc_stream(config: Arc<XhodConnectorConfig>) -> std::io::Result<XhoRpcStream> {
-        // Bound the whole connect/auth/subsystem sequence: a half-dead
-        // network otherwise parks the connector indefinitely.
-        let timeout = std::time::Duration::from_secs(10);
-        tokio::time::timeout(timeout, Self::open_rpc_stream_inner(config))
+    async fn open_rpc_stream(config: Arc<XhodConnectorConfig>) -> io::Result<XhoRpcStream> {
+        Self::open_rpc_stream_inner(config)
             .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "xho-rpc stream setup timed out",
-                )
-            })?
             .map(TokioIo::new)
-            .map_err(std::io::Error::other)
+            .map_err(io::Error::other)
     }
 
-    async fn open_rpc_stream_inner(
-        config: Arc<XhodConnectorConfig>,
-    ) -> Result<ChannelStream<client::Msg>> {
+    async fn open_rpc_stream_inner(config: Arc<XhodConnectorConfig>) -> Result<SshRpcStream> {
         let target = parse_remote_target(&config.address)
             .map_err(|e| anyhow!("failed to parse xhod address {:?}: {}", config.address, e))?;
 
+        let app_config = config.config.read().await.clone();
+        let phase_timeout = app_config.ssh.connect_timeout;
+
         let id_opt = (!config.identity_file.is_empty()).then_some(config.identity_file.as_str());
-        let kh_opt =
-            (!config.known_hosts_path.is_empty()).then_some(config.known_hosts_path.as_str());
-        let (identity_file, _known_hosts_path) = normalize_paths(id_opt, kh_opt).map_err(|e| {
+        let kh_opt = (!config.known_hosts_path.is_empty())
+            .then_some(config.known_hosts_path.as_str())
+            .or_else(|| {
+                (!app_config.ssh.known_hosts_path.is_empty())
+                    .then_some(app_config.ssh.known_hosts_path.as_str())
+            });
+        let (identity_file, known_hosts_path) = normalize_paths(id_opt, kh_opt).map_err(|e| {
             anyhow!(
                 "failed to normalize paths for {}: {}",
                 config.gateway_name,
@@ -218,52 +289,53 @@ impl XhodGateway {
             "opening xho-rpc subsystem"
         );
 
-        let client_config = client::Config {
-            // Keep the gRPC-over-SSH tunnel alive through long idle periods
-            // (e.g. an interactive `xho exec -it` shell sitting at a prompt)
-            // so neither an intermediate NAT nor a server-side idle timer
-            // drops the connection and surfaces a BrokenPipe on the next
-            // keystroke. Mirrors the direct/gateway client path.
-            keepalive_interval: Some(config.keepalive_interval),
-            ..Default::default()
-        };
-        let mut handle = client::connect(
-            Arc::new(client_config),
-            (target.host.as_str(), target.port),
-            ClientHandler::with_policy(
-                &target.host,
-                target.port,
-                &_known_hosts_path,
-                config.host_key_policy,
-                config.rejection.clone(),
-            ),
-        )
-        .await
-        .map_err(|e| {
-            if config
-                .rejection
-                .lock()
-                .expect("host key mutex poisoned")
-                .is_some()
-            {
-                // The typed rejection is surfaced by connect_client via the
-                // shared slot; keep this layer's message lean.
-                anyhow!("SSH connection to {}:{} refused", target.host, target.port)
-            } else {
-                anyhow!(
+        let opts = SshConnectOptions::from_app_config(
+            &target.host,
+            target.port,
+            &app_config,
+            &known_hosts_path,
+        );
+        let mut conn = match connect_ssh(&opts).await {
+            Ok(conn) => conn,
+            Err(err) => {
+                if let Some(rej) = err.downcast_ref::<HostKeyRejection>() {
+                    *config
+                        .rejection
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(rej.clone());
+                    return Err(anyhow!(
+                        "SSH connection to {}:{} refused",
+                        target.host,
+                        target.port
+                    ));
+                }
+                return Err(anyhow!(
                     "SSH connection to {}:{} failed: {}",
                     target.host,
                     target.port,
-                    e
-                )
+                    err
+                ));
             }
-        })?;
+        };
 
-        let auth_result = Self::authenticate_ssh(&mut handle, &target.user, &identity_file).await;
-        if let Err(e) = auth_result {
-            debug!(gateway = %config.gateway_name,
-                "publickey auth failed, trying password via AuthPrompter: {}", e);
-            let password = (config.auth_prompter)(super::auth::AuthPrompt {
+        let pubkey_result = authenticate_publickey_timeout(
+            &mut conn,
+            &target.user,
+            &identity_file,
+            &config.gateway_name,
+            None,
+            None,
+            None,
+            phase_timeout,
+        )
+        .await;
+        if let Err(e) = pubkey_result {
+            debug!(
+                gateway = %config.gateway_name,
+                "publickey auth failed, trying password via AuthPrompter: {}",
+                e
+            );
+            let password = match (config.auth_prompter)(super::auth::AuthPrompt {
                 gateway_name: config.gateway_name.clone(),
                 message: format!(
                     "Password for {}@{}:{}",
@@ -272,72 +344,69 @@ impl XhodGateway {
                 secret: true,
             })
             .await
-            .map_err(|e| {
-                anyhow!(
-                    "AuthPrompter failed for {}@{}:{}: {}",
-                    target.user,
-                    target.host,
-                    target.port,
-                    e
-                )
-            })?;
-
-            super::auth::authenticate_with_password(&mut handle, &target.user, &password)
-                .await
-                .map_err(|e| {
-                    anyhow!(
-                        "password auth failed for {}@{}:{}: {}",
+            {
+                Ok(pw) => Zeroizing::new(pw),
+                Err(prompt_err) => {
+                    conn.abort_transport();
+                    return Err(anyhow!(
+                        "AuthPrompter failed for {}@{}:{}: {}",
                         target.user,
                         target.host,
                         target.port,
-                        e
-                    )
-                })?;
+                        prompt_err
+                    ));
+                }
+            };
+
+            if let Err(pw_err) = authenticate_password_timeout(
+                &mut conn,
+                &target.user,
+                password.as_str(),
+                phase_timeout,
+            )
+            .await
+            {
+                conn.abort_transport();
+                return Err(anyhow!(
+                    "password auth failed for {}@{}:{}: {}",
+                    target.user,
+                    target.host,
+                    target.port,
+                    pw_err
+                ));
+            }
         }
 
-        let ssh_channel = handle.channel_open_session().await.map_err(|e| {
-            anyhow!(
-                "failed to open session channel on {}:{}: {}",
-                target.host,
-                target.port,
-                e
-            )
-        })?;
-        ssh_channel
-            .request_subsystem(true, remote_subsystem_name())
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "failed to start xho-rpc subsystem on {}:{}: {}",
+        let mut ssh_channel = match open_session_channel_timeout(&conn, phase_timeout).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                conn.abort_transport();
+                return Err(anyhow!(
+                    "failed to open session channel on {}:{}: {}",
                     target.host,
                     target.port,
                     e
-                )
-            })?;
-
-        Ok(ssh_channel.into_stream())
-    }
-
-    async fn authenticate_ssh(
-        handle: &mut client::Handle<ClientHandler>,
-        user: &str,
-        identity_file: &str,
-    ) -> Result<()> {
-        let key = load_secret_key(identity_file, None)
-            .map_err(|e| anyhow!("failed to load key {}: {}", identity_file, e))?;
-        let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-        let auth = handle
-            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
-            .await?;
-        if auth.success() {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "publickey authentication failed for {} using {}",
-                user,
-                identity_file
-            ))
+                ));
+            }
+        };
+        if let Err(e) =
+            request_subsystem_timeout(&mut ssh_channel, remote_subsystem_name(), phase_timeout)
+                .await
+        {
+            conn.abort_transport();
+            return Err(anyhow!(
+                "failed to start xho-rpc subsystem on {}:{}: {}",
+                target.host,
+                target.port,
+                e
+            ));
         }
+
+        let cancel = conn.cancel_token();
+        Ok(SshRpcStream {
+            stream: ssh_channel.into_stream(),
+            cancel,
+        })
     }
 
     async fn invalidate_client(&self, generation: u64) {
@@ -354,7 +423,7 @@ impl XhodGateway {
         // Always mark outgoing cross-daemon list_servers RPCs with
         // xho-no-recurse so downstream daemons suppress their own forward
         // XhodGateways and cannot loop back into us via reverse proxies.
-        let mut request = tonic::Request::new(rpc::ServerListRequest {});
+        let mut request = tonic::Request::new(rpc::ServerListRequest { refresh: false });
         request
             .metadata_mut()
             .insert("xho-no-recurse", "true".parse().unwrap());
@@ -365,19 +434,19 @@ impl XhodGateway {
             .map_err(|e| GatewayError::transport(anyhow!("list_servers RPC failed: {}", e)))?
             .into_inner();
 
-        if let Some(ref merged) = response.merged {
-            if !merged.rows.is_empty() {
-                let rows = merged
-                    .rows
-                    .iter()
-                    .filter_map(|rpc_row| {
-                        let server = protocol::server_entry_from_rpc(rpc_row.server.clone()?);
-                        let source = prefix_source(&self.gateway_name, &rpc_row.source);
-                        Some(ServerListRow { source, server })
-                    })
-                    .collect();
-                return Ok(rows);
-            }
+        if let Some(ref merged) = response.merged
+            && !merged.rows.is_empty()
+        {
+            let rows = merged
+                .rows
+                .iter()
+                .filter_map(|rpc_row| {
+                    let server = protocol::server_entry_from_rpc(rpc_row.server.clone()?);
+                    let source = prefix_source(&self.gateway_name, &rpc_row.source);
+                    Some(ServerListRow { source, server })
+                })
+                .collect();
+            return Ok(rows);
         }
 
         let rows = response
@@ -392,6 +461,41 @@ impl XhodGateway {
             })
             .collect();
         Ok(rows)
+    }
+}
+
+fn classify_remote_trust_status(status: tonic::Status) -> (GatewayError, bool) {
+    match status.code() {
+        tonic::Code::Unimplemented => (
+            GatewayError::unsupported(anyhow!(
+                "remote xhod does not support host-key trust; upgrade it"
+            )),
+            false,
+        ),
+        tonic::Code::NotFound => (
+            GatewayError::resolution(anyhow!("trust_host_key RPC failed: {}", status)),
+            false,
+        ),
+        tonic::Code::PermissionDenied | tonic::Code::FailedPrecondition => (
+            GatewayError::host_key(anyhow!("trust_host_key RPC failed: {}", status)),
+            false,
+        ),
+        tonic::Code::InvalidArgument => (
+            GatewayError::execution(anyhow!("trust_host_key RPC failed: {}", status)),
+            false,
+        ),
+        tonic::Code::Unavailable
+        | tonic::Code::Cancelled
+        | tonic::Code::Unknown
+        | tonic::Code::Internal
+        | tonic::Code::DeadlineExceeded => (
+            GatewayError::transport(anyhow!("trust_host_key RPC failed: {}", status)),
+            true,
+        ),
+        _ => (
+            GatewayError::execution(anyhow!("trust_host_key RPC failed: {}", status)),
+            false,
+        ),
     }
 }
 
@@ -431,10 +535,12 @@ impl Gateway for XhodGateway {
         // The remote xhod builds the final command for its own end target via
         // the OpenSession tunnel, so we forward raw argv + shell_command +
         // allocate_pty and let the next hop resolve the shell.
-        let client = self.client().await?;
+        let lease = self.ensure_client().await?;
+        let client = (*lease.resource()).clone();
+        let on_transport_error = self.make_invalidate_hook(lease.generation());
         let command =
             crate::daemon::shell::build_final_command(argv, "", shell_command, allocate_pty);
-        let session = Box::new(TunneledSession::new_with_exec(
+        let session = Box::new(TunneledSession::new_with_exec_and_hooks(
             client,
             target.to_string(),
             argv.to_vec(),
@@ -442,6 +548,8 @@ impl Gateway for XhodGateway {
             no_shell,
             shell_command,
             allocate_pty,
+            Some(Box::new(lease) as Box<dyn Send>),
+            Some(on_transport_error),
         )) as Box<dyn TargetSession>;
         Ok((
             session,
@@ -450,8 +558,15 @@ impl Gateway for XhodGateway {
     }
 
     async fn open_session(&self, target: &str) -> Result<Box<dyn TargetSession>, GatewayError> {
-        let client = self.client().await?;
-        Ok(Box::new(TunneledSession::new(client, target.to_string())) as Box<dyn TargetSession>)
+        let lease = self.ensure_client().await?;
+        let client = (*lease.resource()).clone();
+        let on_transport_error = self.make_invalidate_hook(lease.generation());
+        Ok(Box::new(TunneledSession::new_with_hooks(
+            client,
+            target.to_string(),
+            Some(Box::new(lease) as Box<dyn Send>),
+            Some(on_transport_error),
+        )) as Box<dyn TargetSession>)
     }
 
     fn host_key_trust_targets(
@@ -533,9 +648,14 @@ impl Gateway for XhodGateway {
                     e
                 ))
             })?;
+            let app_config = self.config.read().await.clone();
             let id_opt = (!self.identity_file.is_empty()).then_some(self.identity_file.as_str());
-            let kh_opt =
-                (!self.known_hosts_path.is_empty()).then_some(self.known_hosts_path.as_str());
+            let kh_opt = (!self.known_hosts_path.is_empty())
+                .then_some(self.known_hosts_path.as_str())
+                .or_else(|| {
+                    (!app_config.ssh.known_hosts_path.is_empty())
+                        .then_some(app_config.ssh.known_hosts_path.as_str())
+                });
             let (_identity_file, known_hosts_path) =
                 normalize_paths(id_opt, kh_opt).map_err(|e| {
                     GatewayError::resolution(anyhow!(
@@ -544,12 +664,11 @@ impl Gateway for XhodGateway {
                         e
                     ))
                 })?;
-            let connect_timeout = self.config.read().await.ssh.connect_timeout;
             let outcome = trust_endpoint(
                 &target_addr.host,
                 target_addr.port,
                 std::path::Path::new(&known_hosts_path),
-                connect_timeout,
+                app_config.ssh.connect_timeout,
                 EndpointTrustRequest {
                     fingerprint: request.fingerprint,
                     accept_new: request.accept_new,
@@ -557,7 +676,7 @@ impl Gateway for XhodGateway {
                 },
             )
             .await
-            .map_err(GatewayError::transport)?;
+            .map_err(classify_trust_endpoint_error)?;
             let (state, algorithm, fingerprint, known_fingerprint) = outcome.into_parts();
             return Ok(crate::protocol::TrustOutcome {
                 state,
@@ -571,9 +690,11 @@ impl Gateway for XhodGateway {
         }
 
         // Forward to the remote daemon so trust is written where the outbound
-        // SSH connection to the end target is actually opened.
-        let mut client = self.client().await?;
-        let response = client
+        // SSH connection to the end target is actually opened. Hold the lease
+        // across the call and invalidate on transport failure.
+        let lease = self.ensure_client().await?;
+        let mut client = (*lease.resource()).clone();
+        let response = match client
             .trust_host_key(rpc::TrustHostKeyRequest {
                 target: target.to_string(),
                 fingerprint: request.fingerprint.unwrap_or_default(),
@@ -581,16 +702,16 @@ impl Gateway for XhodGateway {
                 replace: request.replace,
             })
             .await
-            .map_err(|status| {
-                if status.code() == tonic::Code::Unimplemented {
-                    GatewayError::unsupported(anyhow!(
-                        "remote xhod does not support host-key trust; upgrade it"
-                    ))
-                } else {
-                    GatewayError::transport(anyhow!("trust_host_key RPC failed: {}", status))
+        {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                let (err, should_invalidate) = classify_remote_trust_status(status);
+                if should_invalidate {
+                    self.invalidate_client(lease.generation()).await;
                 }
-            })?
-            .into_inner();
+                return Err(err);
+            }
+        };
         Ok(protocol::trust_outcome_from_rpc(response))
     }
 }
@@ -643,5 +764,29 @@ mod tests {
 
         assert!(rows.is_empty());
         assert_eq!(gateway.client.current_generation().await, None);
+    }
+
+    #[test]
+    fn remote_trust_status_classification_separates_resolution_host_key_and_transport() {
+        let (err, inv) = classify_remote_trust_status(tonic::Status::not_found("no such host"));
+        assert_eq!(err.kind, ErrorKind::Resolution);
+        assert!(!inv);
+
+        let (err, inv) =
+            classify_remote_trust_status(tonic::Status::permission_denied("fingerprint mismatch"));
+        assert_eq!(err.kind, ErrorKind::HostKey);
+        assert!(!inv);
+
+        let (err, inv) = classify_remote_trust_status(tonic::Status::invalid_argument("bad arg"));
+        assert_eq!(err.kind, ErrorKind::Execution);
+        assert!(!inv);
+
+        let (err, inv) = classify_remote_trust_status(tonic::Status::unimplemented("old xhod"));
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!inv);
+
+        let (err, inv) = classify_remote_trust_status(tonic::Status::unavailable("broken pipe"));
+        assert_eq!(err.kind, ErrorKind::Transport);
+        assert!(inv);
     }
 }

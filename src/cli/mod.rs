@@ -17,7 +17,7 @@ use std::io::IsTerminal;
 
 use anyhow::Result;
 
-pub use args::{ArunCli, ArunCommand, DaemonCommand, HostCommand, OutputFormat, TokenCommand};
+pub use args::{DaemonCommand, HostCommand, OutputFormat, TokenCommand, XhoCli, XhoCommand};
 pub use output::print_version_json;
 pub use tty::{RawModeGuard, set_raw_mode_stdin};
 
@@ -33,38 +33,58 @@ use crate::types::{
     stdin_intent_from_flags, tty_intent_from_flags,
 };
 
-use self::copy::run_copy;
+use self::copy::{CopyRequestOptions, run_copy};
 use self::daemon::run_daemon_command;
-use self::exec::{detect_double_dash_separator, run_command};
+use self::exec::{ExecRunOptions, detect_double_dash_separator, run_command};
 use self::host::run_host_command;
 use self::output::{list_servers, list_servers_json, status, status_json};
 use self::secret::run_secret_command;
 use self::token::run_token_command;
 
 /// Classify a daemon error message into a typed [`XhoError`] with the correct
-/// exit code. The daemon's `GatewayError` prefixes messages with `[kind]`
-/// (e.g. `[transport] channel closed`, `[resolution] target not found`).
-/// This maps those prefixes (and common phrasings) to the documented exit-code
-/// taxonomy so callers can distinguish failure modes without parsing prose.
+/// exit code when `ErrorKind::Unspecified` is received.
+///
+/// Prefers explicit structured prefixes (`[resolution]`, `[unsupported]`,
+/// `[host key]`, `[transport]`, `[timeout]`, `[authorization]`) and uses
+/// specific phrases rather than broad words like `"auth"`, `"review"`, or
+/// `"not found"` so unrelated remote output is not misclassified.
 pub(crate) fn classify_daemon_error(message: &str) -> XhoError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("[resolution]")
-        || lower.contains("not found")
-        || lower.contains("unknown target")
         || lower.contains("[unsupported]")
+        || lower.contains("unknown target")
+        || lower.contains("target not found")
         || lower.contains("no route")
+        || lower.contains("no gateway named")
+        || lower.contains("unsupported capability")
     {
         XhoError::TargetNotFound(message.to_string())
-    } else if lower.contains("auth")
-        || lower.contains("denied")
-        || lower.contains("review")
+    } else if lower.contains("[host key]")
+        || lower.contains("[authorization]")
         || lower.contains("host key")
         || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("auth failed")
+        || lower.contains("review denied")
+        || lower.contains("copy denied")
+        || lower.contains("command denied")
+        || lower.contains("access denied")
     {
         XhoError::CannotExecute(message.to_string())
-    } else if lower.contains("timed out") || lower.contains("timeout") {
+    } else if lower.contains("[timeout]")
+        || lower.contains("timed out")
+        || lower.contains("deadline exceeded")
+        || lower.contains("operation timeout")
+    {
         XhoError::Timeout(message.to_string())
-    } else if lower.contains("[transport]") || lower.contains("connection") {
+    } else if lower.contains("[transport]")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection lost")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("daemon unreachable")
+    {
         XhoError::Internal(message.to_string())
     } else {
         XhoError::General(message.to_string())
@@ -88,11 +108,11 @@ pub(crate) fn classify_daemon_error_kind(
     }
 }
 
-pub async fn run_cli(cli: ArunCli) -> Result<i32> {
+pub async fn run_cli(cli: XhoCli) -> Result<i32> {
     let yes = cli.yes;
     let output_format = cli.output_format;
     match cli.command {
-        ArunCommand::Exec {
+        XhoCommand::Exec {
             target,
             cmd,
             timeout,
@@ -103,28 +123,31 @@ pub async fn run_cli(cli: ArunCli) -> Result<i32> {
             shell,
             no_shell,
         } => {
-            let Some(timeout_ms) = parse_timeout_ms(timeout.as_deref())? else {
-                return Ok(125);
-            };
+            let timeout_ms = parse_timeout_ms(timeout.as_deref())?;
 
             if cmd.is_empty() {
-                eprintln!("error: at least one command argument is required");
-                return Ok(125);
+                return Err(XhoError::UsageError(
+                    "at least one command argument is required".to_string(),
+                )
+                .into());
             }
 
             let has_separator = detect_double_dash_separator(&target);
             if !has_separator && cmd.len() > 1 {
-                eprintln!(
-                    "error: multiple command arguments require a `--` separator or quoting as a single string"
-                );
-                return Ok(125);
+                return Err(XhoError::UsageError(
+                    "multiple command arguments require a `--` separator or quoting as a single string"
+                        .to_string(),
+                )
+                .into());
             }
 
             let shell_command = !has_separator && cmd.len() == 1;
             let argv = cmd;
 
             let stdout_is_tty = std::io::stdout().is_terminal();
-            let config = AppConfig::load(None).unwrap_or_default();
+            // Propagate syntax/permission errors; AppConfig::load already returns
+            // defaults when `~/.xho/config.toml` does not exist.
+            let config = AppConfig::load(None)?;
             let tty_flags = ExecTtyFlags {
                 force_tty: tty,
                 force_no_tty: no_tty,
@@ -138,7 +161,7 @@ pub async fn run_cli(cli: ArunCli) -> Result<i32> {
             let tty_intent = tty_intent_from_flags(&tty_flags);
             let stdin_intent = stdin_intent_from_flags(&stdin_flags);
 
-            run_command(
+            run_command(ExecRunOptions {
                 target,
                 argv,
                 shell_command,
@@ -149,12 +172,12 @@ pub async fn run_cli(cli: ArunCli) -> Result<i32> {
                 timeout_ms,
                 shell,
                 no_shell,
-                &config,
                 yes,
-            )
+                output_format,
+            })
             .await
         }
-        ArunCommand::Cp {
+        XhoCommand::Cp {
             recursive,
             resume,
             quiet,
@@ -162,48 +185,59 @@ pub async fn run_cli(cli: ArunCli) -> Result<i32> {
             dest,
             timeout,
         } => {
-            let Some(timeout_ms) = parse_timeout_ms(timeout.as_deref())? else {
-                return Ok(125);
-            };
-            run_copy(recursive, resume, quiet, yes, source, dest, timeout_ms).await
+            let timeout_ms = parse_timeout_ms(timeout.as_deref())?;
+            run_copy(CopyRequestOptions {
+                recursive,
+                resume,
+                quiet,
+                yes,
+                source,
+                dest,
+                timeout_ms,
+                output_format,
+            })
+            .await
         }
-        ArunCommand::Status => {
+        XhoCommand::Status => {
             if matches!(output_format, OutputFormat::Json) {
                 status_json().await
             } else {
                 status().await
             }
         }
-        ArunCommand::Ls { refresh } => {
+        XhoCommand::Ls { refresh } => {
             if matches!(output_format, OutputFormat::Json) {
                 list_servers_json(refresh).await
             } else {
                 list_servers(refresh).await
             }
         }
-        ArunCommand::Host { command } => run_host_command(command).await,
-        ArunCommand::Daemon { command } => run_daemon_command(command).await,
-        ArunCommand::Token { command } => run_token_command(command).await,
-        ArunCommand::Secret { config, command } => run_secret_command(config.as_deref(), command),
+        XhoCommand::Host { command } => run_host_command(command, output_format).await,
+        XhoCommand::Daemon { command } => run_daemon_command(command, output_format).await,
+        XhoCommand::Token { command } => run_token_command(command, output_format).await,
+        XhoCommand::Secret { config, command } => {
+            run_secret_command(config.as_deref(), command, output_format)
+        }
     }
 }
 
-fn parse_timeout_ms(timeout: Option<&str>) -> Result<Option<u64>> {
+fn parse_timeout_ms(timeout: Option<&str>) -> Result<u64> {
     let Some(timeout_str) = timeout else {
-        return Ok(Some(0));
+        return Ok(0);
     };
     match parse_duration(timeout_str) {
         Ok(dur) => {
             let secs = dur.as_secs();
-            if secs < 1 || secs > 86400 {
-                eprintln!("error: timeout must be between 1s and 86400s");
-                return Ok(None);
+            if !(1..=86400).contains(&secs) {
+                return Err(XhoError::UsageError(
+                    "timeout must be between 1s and 86400s".to_string(),
+                )
+                .into());
             }
-            Ok(Some(dur.as_millis() as u64))
+            Ok(dur.as_millis() as u64)
         }
         Err(e) => {
-            eprintln!("error: invalid timeout '{}': {}", timeout_str, e);
-            Ok(None)
+            Err(XhoError::UsageError(format!("invalid timeout '{}': {}", timeout_str, e)).into())
         }
     }
 }
@@ -228,5 +262,32 @@ mod host_key_classification_tests {
             XhoError::CannotExecute(_) => {}
             other => panic!("expected CannotExecute, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unrelated_prose_is_not_misclassified() {
+        assert!(matches!(
+            classify_daemon_error("author field missing in manifest"),
+            XhoError::General(_)
+        ));
+        assert!(matches!(
+            classify_daemon_error("preview generation failed"),
+            XhoError::General(_)
+        ));
+        assert!(matches!(
+            classify_daemon_error("grep: /tmp/foo: file not found"),
+            XhoError::General(_)
+        ));
+    }
+
+    #[test]
+    fn parse_timeout_ms_returns_usage_error_exit_code_2() {
+        let err = parse_timeout_ms(Some("0s")).unwrap_err();
+        let xho_err = err.downcast_ref::<XhoError>().unwrap();
+        assert_eq!(xho_err.exit_code(), 2);
+
+        let err = parse_timeout_ms(Some("not-a-duration")).unwrap_err();
+        let xho_err = err.downcast_ref::<XhoError>().unwrap();
+        assert_eq!(xho_err.exit_code(), 2);
     }
 }

@@ -6,7 +6,7 @@
 use clap::Parser;
 use proptest::prelude::*;
 
-use xho::cli::{ArunCli, ArunCommand, HostCommand};
+use xho::cli::{HostCommand, XhoCli, XhoCommand};
 use xho::config::RESERVED_NAMES;
 
 // ---------------------------------------------------------------------------
@@ -76,10 +76,10 @@ proptest! {
         ];
 
         // Parse via clap — clap does not validate names, so parsing succeeds
-        let cli = ArunCli::try_parse_from(&args);
+        let cli = XhoCli::try_parse_from(&args);
         prop_assert!(
             cli.is_ok(),
-            "ArunCli::try_parse_from failed for args {:?}: {:?}",
+            "XhoCli::try_parse_from failed for args {:?}: {:?}",
             args,
             cli.err()
         );
@@ -87,7 +87,7 @@ proptest! {
 
         // Extract the Host { Add { .. } } variant
         match cli.command {
-            ArunCommand::Host { command: HostCommand::Add { name, .. } } => {
+            XhoCommand::Host { command: HostCommand::Add { name, .. } } => {
                 // Verify the parsed name matches the reserved name
                 prop_assert_eq!(
                     &name, &reserved_name,
@@ -115,7 +115,7 @@ proptest! {
 // must round-trip through clap into HostCommand::Trust.
 #[test]
 fn trust_subcommand_parses_target_and_flags() {
-    let cli = ArunCli::try_parse_from([
+    let cli = XhoCli::try_parse_from([
         "xho",
         "host",
         "trust",
@@ -126,7 +126,7 @@ fn trust_subcommand_parses_target_and_flags() {
     ])
     .expect("trust subcommand must parse");
     match cli.command {
-        ArunCommand::Host {
+        XhoCommand::Host {
             command:
                 HostCommand::Trust {
                     target,
@@ -141,10 +141,10 @@ fn trust_subcommand_parses_target_and_flags() {
         other => panic!("expected Host {{ Trust {{ .. }} }}, got {other:?}"),
     }
 
-    let cli = ArunCli::try_parse_from(["xho", "host", "trust", "nas2"])
+    let cli = XhoCli::try_parse_from(["xho", "host", "trust", "nas2"])
         .expect("bare trust target must parse");
     match cli.command {
-        ArunCommand::Host {
+        XhoCommand::Host {
             command:
                 HostCommand::Trust {
                     target,

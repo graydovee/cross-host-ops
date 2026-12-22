@@ -1,30 +1,36 @@
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tonic::{Status, Streaming};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::oversight::audit;
 use crate::oversight::{Caller, OperationDetail, OperationKind};
 use crate::protocol::{ExecRequest, ServerEvent, rpc as proto_rpc};
 
-use super::gateway::{GatewayKind, Route};
+use super::gateway::Route;
 use super::host_key;
 use super::oversight_glue::{
-    Enforced, audit_event_result, audit_started, run_review, wait_for_confirmation,
+    AbortOnDrop, Enforced, OperationAuditFinalizer, audit_started, run_review_cancellable,
+    wait_for_confirmation,
 };
 use super::session;
 use super::shell::build_final_command;
 use super::state::{DaemonState, resolve_target_with_merged_view};
 
+/// Bounded buffer between `drive_exec` and the gRPC stream pump for
+/// end-to-end backpressure.
+const EXEC_EVENT_CHANNEL_CAPACITY: usize = 128;
+
 struct PreparedExec {
     execution_id: Uuid,
     route: Route,
-    gateway_kind: Option<GatewayKind>,
+    audit_finalizer: OperationAuditFinalizer,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_exec_context(
     request: &ExecRequest,
     state: &DaemonState,
@@ -85,8 +91,17 @@ async fn prepare_exec_context(
         Some(request.timeout_ms),
         &detail,
     );
+    let audit_finalizer = OperationAuditFinalizer::new(
+        op_kind,
+        caller.clone(),
+        route.clone(),
+        gateway_kind,
+        execution_id.to_string(),
+        Some(request.target.clone()),
+        Some(request.timeout_ms),
+    );
 
-    match run_review(
+    match run_review_cancellable(
         state,
         &config,
         op_kind,
@@ -96,42 +111,24 @@ async fn prepare_exec_context(
         Some(&execution_id.to_string()),
         Some(request.timeout_ms),
         &detail,
+        sender,
     )
-    .await
+    .await?
     {
         Enforced::Proceed => {}
         Enforced::Confirm(reason) => {
             debug!(execution_id = %execution_id, interactive, "waiting for confirmation");
-            if let Err(err) = wait_for_confirmation(execution_id, inbound, sender, &reason).await {
-                audit::record(&audit_event_result(
-                    op_kind,
-                    caller,
-                    &route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(request.timeout_ms),
-                    "denied",
-                    None,
-                    Some(&err.to_string()),
-                ));
+            if let Err(err) =
+                wait_for_confirmation(execution_id, inbound, sender, &reason, request.timeout_ms)
+                    .await
+            {
+                audit_finalizer.record_denied(&err.to_string());
                 return Err(err);
             }
         }
         Enforced::Denied(reason) => {
             warn!(execution_id = %execution_id, interactive, "execution denied by review");
-            audit::record(&audit_event_result(
-                op_kind,
-                caller,
-                &route,
-                gateway_kind,
-                &execution_id.to_string(),
-                Some(&request.target),
-                Some(request.timeout_ms),
-                "denied",
-                None,
-                Some(&reason),
-            ));
+            audit_finalizer.record_denied(&reason);
             send_execute_event(
                 sender,
                 ServerEvent::Error {
@@ -155,35 +152,26 @@ async fn prepare_exec_context(
     )
     .await
     {
-        audit::record(&audit_event_result(
-            op_kind,
-            caller,
-            &route,
-            gateway_kind,
-            &execution_id.to_string(),
-            Some(&request.target),
-            Some(request.timeout_ms),
-            "failed",
-            None,
-            Some(&err.to_string()),
-        ));
+        audit_finalizer.record_failed(&err.to_string());
         return Err(err);
     }
 
     Ok(Some(PreparedExec {
         execution_id,
         route,
-        gateway_kind,
+        audit_finalizer,
     }))
 }
 
 pub(crate) async fn process_execute(
     request: ExecRequest,
     state: &DaemonState,
-    inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
+    mut inbound: Streaming<proto_rpc::ExecuteRequest>,
     sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
     caller: Caller,
 ) -> Result<()> {
+    let _active_exec_guard = state.runtime_status.track_execution();
+
     if request.argv.is_empty() {
         bail!("argv must not be empty");
     }
@@ -213,7 +201,7 @@ pub(crate) async fn process_execute(
         return process_interactive_execute(request, state, inbound, sender, caller).await;
     }
 
-    let (mut stdin_tx, stdin_rx) = if request.stdin {
+    let (stdin_tx, stdin_rx) = if request.stdin {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
         (Some(tx), Some(rx))
     } else {
@@ -223,7 +211,7 @@ pub(crate) async fn process_execute(
     let Some(prepared) = prepare_exec_context(
         &request,
         state,
-        inbound,
+        &mut inbound,
         sender,
         &caller,
         OperationKind::Exec,
@@ -236,9 +224,9 @@ pub(crate) async fn process_execute(
     };
     let execution_id = prepared.execution_id;
     let route = &prepared.route;
-    let gateway_kind = prepared.gateway_kind;
+    let audit_finalizer = prepared.audit_finalizer;
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::channel(EXEC_EVENT_CHANNEL_CAPACITY);
     let timeout_ms = request.timeout_ms;
     let stdin_enabled = request.stdin;
 
@@ -266,14 +254,57 @@ pub(crate) async fn process_execute(
             session::drive_exec(sess, spec, tty, cols, rows, event_tx, stdin_rx).await
         })
     };
+    // Guard ensures `exec_task` is aborted if `send_execute_event(Started)`
+    // fails or the RPC task is cancelled before completion.
+    let mut exec_guard = AbortOnDrop::new(exec_task.abort_handle());
+
+    // Decouple inbound stdin forwarding into its own task so a full stdin
+    // buffer never stalls stdout draining, timeout enforcement, or disconnect
+    // detection in the main `select!` loop.
+    let inbound_task = tokio::spawn(async move {
+        let mut stdin_tx = stdin_tx;
+        loop {
+            match inbound.message().await {
+                Ok(Some(message)) => {
+                    if let Some(proto_rpc::execute_request::Request::StdinData(stdin_data)) =
+                        message.request
+                        && stdin_enabled
+                    {
+                        if stdin_data.data.is_empty() {
+                            info!(
+                                execution_id = %execution_id,
+                                "received explicit stdin EOF sentinel"
+                            );
+                            stdin_tx.take();
+                            break;
+                        }
+                        if let Some(ref tx) = stdin_tx
+                            && tx.send(stdin_data.data).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    debug!(execution_id = %execution_id, "client inbound stream closed");
+                    break;
+                }
+                Err(e) => {
+                    debug!(execution_id = %execution_id, error = %e, "inbound stream error");
+                    break;
+                }
+            }
+        }
+        // Dropping `stdin_tx` here signals EOF to `drive_exec`.
+    });
+    let _inbound_guard = AbortOnDrop::new(inbound_task.abort_handle());
+
     send_execute_event(sender, ServerEvent::Started).await?;
     tokio::pin!(exec_task);
 
     let timeout_deadline =
         (timeout_ms > 0).then(|| tokio::time::sleep(Duration::from_millis(timeout_ms)));
     tokio::pin!(timeout_deadline);
-
-    let mut inbound_closed = false;
 
     loop {
         tokio::select! {
@@ -284,44 +315,20 @@ pub(crate) async fn process_execute(
                         error = %format!("{error:#}"),
                         "client receive stream closed; aborting execution"
                     );
-                    stdin_tx.take();
                     exec_task.abort();
                     let _ = (&mut exec_task).await;
+                    exec_guard.disarm();
+                    audit_finalizer.record_aborted("client receive stream closed");
                     return Ok(());
                 }
             }
             _ = sender.closed() => {
                 debug!(execution_id = %execution_id, "client receive stream closed; aborting execution");
-                stdin_tx.take();
                 exec_task.abort();
                 let _ = (&mut exec_task).await;
+                exec_guard.disarm();
+                audit_finalizer.record_aborted("client receive stream closed");
                 return Ok(());
-            }
-            msg = inbound.message(), if !inbound_closed => {
-                match msg {
-                    Ok(Some(message)) => {
-                        if let Some(proto_rpc::execute_request::Request::StdinData(stdin_data)) = message.request {
-                            if stdin_enabled {
-                                if stdin_data.data.is_empty() {
-                                    info!(execution_id = %execution_id, "received explicit stdin EOF sentinel");
-                                    stdin_tx.take();
-                                } else if let Some(ref tx) = stdin_tx {
-                                    let _ = tx.send(stdin_data.data).await;
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        debug!(execution_id = %execution_id, "client inbound stream closed");
-                        stdin_tx.take();
-                        inbound_closed = true;
-                    }
-                    Err(e) => {
-                        debug!(execution_id = %execution_id, error = %e, "inbound stream error");
-                        stdin_tx.take();
-                        inbound_closed = true;
-                    }
-                }
             }
             _ = async {
                 match timeout_deadline.as_mut().as_pin_mut() {
@@ -330,67 +337,41 @@ pub(crate) async fn process_execute(
                 }
             } => {
                 warn!(execution_id = %execution_id, timeout_ms, "execution timed out");
-                stdin_tx.take();
                 exec_task.abort();
                 let _ = (&mut exec_task).await;
+                exec_guard.disarm();
                 while let Ok(event) = event_rx.try_recv() {
                     if send_execute_event(sender, event).await.is_err() {
+                        audit_finalizer.record_timeout();
                         return Ok(());
                     }
                 }
-                audit::record(&audit_event_result(
-                    OperationKind::Exec,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "timeout",
-                    Some(124),
-                    None,
-                ));
+                audit_finalizer.record_timeout();
                 let _ = send_execute_event(sender, ServerEvent::ExitStatus { code: 124 }).await;
                 break;
             }
             result = &mut exec_task => {
+                exec_guard.disarm();
                 let code = match result? {
                     Ok(c) => c,
                     Err(e) => {
-                        audit::record(&audit_event_result(
-                            OperationKind::Exec,
-                            &caller,
-                            route,
-                            gateway_kind,
-                            &execution_id.to_string(),
-                            Some(&request.target),
-                            Some(timeout_ms),
-                            "failed",
-                            None,
-                            Some(&e.to_string()),
-                        ));
-                        let _ = send_execute_event(sender, ServerEvent::Error { message: e.to_string() }).await;
+                        audit_finalizer.record_failed(&e.to_string());
+                        let _ = send_execute_event(
+                            sender,
+                            ServerEvent::Error { message: e.to_string() },
+                        )
+                        .await;
                         return Ok(());
                     }
                 };
                 while let Ok(event) = event_rx.try_recv() {
                     if send_execute_event(sender, event).await.is_err() {
+                        audit_finalizer.record_completed(code);
                         return Ok(());
                     }
                 }
                 info!(execution_id = %execution_id, code, "execution finished");
-                audit::record(&audit_event_result(
-                    OperationKind::Exec,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "completed",
-                    Some(code),
-                    None,
-                ));
+                audit_finalizer.record_completed(code);
                 let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
                 break;
             }
@@ -403,14 +384,14 @@ pub(crate) async fn process_execute(
 async fn process_interactive_execute(
     request: ExecRequest,
     state: &DaemonState,
-    inbound: &mut Streaming<proto_rpc::ExecuteRequest>,
+    mut inbound: Streaming<proto_rpc::ExecuteRequest>,
     sender: &mpsc::Sender<Result<proto_rpc::ExecuteResponse, Status>>,
     caller: Caller,
 ) -> Result<()> {
     let Some(prepared) = prepare_exec_context(
         &request,
         state,
-        inbound,
+        &mut inbound,
         sender,
         &caller,
         OperationKind::ExecInteractive,
@@ -423,8 +404,10 @@ async fn process_interactive_execute(
     };
     let execution_id = prepared.execution_id;
     let route = &prepared.route;
-    let gateway_kind = prepared.gateway_kind;
+    let audit_finalizer = prepared.audit_finalizer;
 
+    // `InteractiveHandle` aborts its bridging tasks in `Drop`, so early `?`
+    // returns (including `Started` send failure) cannot leak PTY/session tasks.
     let mut handle: session::InteractiveHandle = {
         let (sess, spec) = session::open_exec_session(
             state,
@@ -444,6 +427,45 @@ async fn process_interactive_execute(
         session::drive_interactive(sess, exec_command, request.term_cols, request.term_rows).await?
     };
 
+    // Decouple inbound stdin + resize forwarding into its own task so bounded
+    // `stdin_tx`/`resize_tx` backpressure never stalls stdout draining,
+    // `sender.closed()`, or `timeout_deadline`.
+    let (client_disconnect_tx, mut client_disconnect_rx) = oneshot::channel::<&'static str>();
+    let inbound_stdin_tx = handle.stdin_tx.clone();
+    let inbound_resize_tx = handle.resize_tx.clone();
+    let inbound_task = tokio::spawn(async move {
+        loop {
+            match inbound.message().await {
+                Ok(Some(message)) => match message.request {
+                    Some(proto_rpc::execute_request::Request::StdinData(stdin)) => {
+                        if inbound_stdin_tx.send(stdin.data).await.is_err() {
+                            // Remote session closed its stdin side; let the
+                            // main loop drain stdout and receive the real exit
+                            // code rather than aborting prematurely.
+                            debug!(execution_id = %execution_id, "interactive stdin_tx closed");
+                            break;
+                        }
+                    }
+                    Some(proto_rpc::execute_request::Request::WindowResize(resize)) => {
+                        let _ = inbound_resize_tx.send((resize.cols, resize.rows)).await;
+                    }
+                    _ => {}
+                },
+                Ok(None) => {
+                    debug!(execution_id = %execution_id, "client disconnected (interactive)");
+                    let _ = client_disconnect_tx.send("client disconnected");
+                    break;
+                }
+                Err(e) => {
+                    warn!(execution_id = %execution_id, error = %e, "inbound stream error (interactive)");
+                    let _ = client_disconnect_tx.send("inbound stream error");
+                    break;
+                }
+            }
+        }
+    });
+    let _inbound_guard = AbortOnDrop::new(inbound_task.abort_handle());
+
     send_execute_event(sender, ServerEvent::Started).await?;
     info!(execution_id = %execution_id, "interactive session started");
 
@@ -452,6 +474,8 @@ async fn process_interactive_execute(
         (timeout_ms > 0).then(|| tokio::time::sleep(Duration::from_millis(timeout_ms)));
     tokio::pin!(timeout_deadline);
 
+    let mut inbound_disconnect_open = true;
+
     loop {
         tokio::select! {
             data = handle.stdout_rx.recv() => {
@@ -459,69 +483,43 @@ async fn process_interactive_execute(
                     Some(bytes) => {
                         if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
                             debug!(execution_id = %execution_id, "client receive stream closed (interactive)");
-                            abort_interactive_handles(&handle.abort_handles);
+                            audit_finalizer.record_aborted("client receive stream closed");
                             break;
                         }
                     }
                     None => {
                         debug!(execution_id = %execution_id, "stdout channel closed; awaiting exit code");
+                        // Await `exit_rx` BEFORE dropping `handle` so we receive
+                        // the real exit code rather than aborting `exit_tx`.
                         let code = (&mut handle.exit_rx).await.unwrap_or(255);
                         info!(execution_id = %execution_id, code, "interactive session exited (after stdout close)");
                         while let Ok(bytes) = handle.stdout_rx.try_recv() {
                             if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
+                                audit_finalizer.record_completed(code);
                                 return Ok(());
                             }
                         }
-                        audit::record(&audit_event_result(
-                            OperationKind::ExecInteractive,
-                            &caller,
-                            route,
-                            gateway_kind,
-                            &execution_id.to_string(),
-                            Some(&request.target),
-                            Some(timeout_ms),
-                            "completed",
-                            Some(code),
-                            None,
-                        ));
+                        audit_finalizer.record_completed(code);
                         let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
                         break;
                     }
                 }
             }
-            msg = inbound.message() => {
-                match msg {
-                    Ok(Some(message)) => {
-                        match message.request {
-                            Some(proto_rpc::execute_request::Request::StdinData(stdin)) => {
-                                if handle.stdin_tx.send(stdin.data).await.is_err() {
-                                    debug!(execution_id = %execution_id, "stdin_tx closed");
-                                    abort_interactive_handles(&handle.abort_handles);
-                                    let code = (&mut handle.exit_rx).await.unwrap_or(255);
-                                    while let Ok(bytes) = handle.stdout_rx.try_recv() {
-                                        if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
-                                            return Ok(());
-                                        }
-                                    }
-                                    let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
-                                    break;
-                                }
-                            }
-                            Some(proto_rpc::execute_request::Request::WindowResize(resize)) => {
-                                let _ = handle.resize_tx.send((resize.cols, resize.rows)).await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ok(None) => {
-                        debug!(execution_id = %execution_id, "client disconnected (interactive)");
-                        abort_interactive_handles(&handle.abort_handles);
+            _ = sender.closed() => {
+                debug!(execution_id = %execution_id, "client receive stream closed (interactive)");
+                audit_finalizer.record_aborted("client receive stream closed");
+                break;
+            }
+            reason = &mut client_disconnect_rx, if inbound_disconnect_open => {
+                match reason {
+                    Ok(msg) => {
+                        audit_finalizer.record_aborted(msg);
                         break;
                     }
-                    Err(e) => {
-                        warn!(execution_id = %execution_id, error = %e, "inbound stream error (interactive)");
-                        abort_interactive_handles(&handle.abort_handles);
-                        break;
+                    Err(_) => {
+                        // `inbound_task` exited because `stdin_tx` closed on
+                        // remote exit; keep draining stdout and wait for `exit_rx`.
+                        inbound_disconnect_open = false;
                     }
                 }
             }
@@ -535,21 +533,11 @@ async fn process_interactive_execute(
                 abort_interactive_handles(&handle.abort_handles);
                 while let Ok(bytes) = handle.stdout_rx.try_recv() {
                     if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
+                        audit_finalizer.record_timeout();
                         return Ok(());
                     }
                 }
-                audit::record(&audit_event_result(
-                    OperationKind::ExecInteractive,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "timeout",
-                    Some(124),
-                    None,
-                ));
+                audit_finalizer.record_timeout();
                 let _ = send_execute_event(sender, ServerEvent::ExitStatus { code: 124 }).await;
                 break;
             }
@@ -558,21 +546,11 @@ async fn process_interactive_execute(
                 info!(execution_id = %execution_id, code, "interactive session exited");
                 while let Ok(bytes) = handle.stdout_rx.try_recv() {
                     if send_execute_event(sender, ServerEvent::Stdout { data: bytes }).await.is_err() {
+                        audit_finalizer.record_completed(code);
                         return Ok(());
                     }
                 }
-                audit::record(&audit_event_result(
-                    OperationKind::ExecInteractive,
-                    &caller,
-                    route,
-                    gateway_kind,
-                    &execution_id.to_string(),
-                    Some(&request.target),
-                    Some(timeout_ms),
-                    "completed",
-                    Some(code),
-                    None,
-                ));
+                audit_finalizer.record_completed(code);
                 let _ = send_execute_event(sender, ServerEvent::ExitStatus { code }).await;
                 break;
             }
@@ -582,7 +560,7 @@ async fn process_interactive_execute(
     Ok(())
 }
 
-fn abort_interactive_handles(handles: &[tokio::task::AbortHandle]) {
+fn abort_interactive_handles(handles: &[AbortHandle]) {
     for handle in handles {
         handle.abort();
     }

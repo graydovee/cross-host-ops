@@ -21,7 +21,10 @@ use tonic::Request;
 use crate::protocol::rpc as r;
 use crate::protocol::rpc::xho_rpc_client::XhoRpcClient;
 
-use super::{SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession};
+use super::{
+    SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession,
+    session_event_channel,
+};
 
 type RpcClient = XhoRpcClient<tonic::transport::Channel>;
 
@@ -32,7 +35,16 @@ pub(crate) struct TunneledSession {
 
 impl TunneledSession {
     pub(crate) fn new(client: RpcClient, target: String) -> Self {
-        Self::new_with_exec(
+        Self::new_with_hooks(client, target, None, None)
+    }
+
+    pub(crate) fn new_with_hooks(
+        client: RpcClient,
+        target: String,
+        lease_guard: Option<Box<dyn Send>>,
+        on_transport_error: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        Self::new_with_exec_and_hooks(
             client,
             target,
             Vec::new(),
@@ -40,6 +52,8 @@ impl TunneledSession {
             false,
             false,
             false,
+            lease_guard,
+            on_transport_error,
         )
     }
 
@@ -52,8 +66,33 @@ impl TunneledSession {
         shell_command: bool,
         allocate_pty: bool,
     ) -> Self {
+        Self::new_with_exec_and_hooks(
+            client,
+            target,
+            argv,
+            shell,
+            no_shell,
+            shell_command,
+            allocate_pty,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_exec_and_hooks(
+        client: RpcClient,
+        target: String,
+        argv: Vec<String>,
+        shell: String,
+        no_shell: bool,
+        shell_command: bool,
+        allocate_pty: bool,
+        lease_guard: Option<Box<dyn Send>>,
+        on_transport_error: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let (events_tx, stream) = session_event_channel();
         tokio::spawn(driver(
             client,
             target,
@@ -64,10 +103,12 @@ impl TunneledSession {
             allocate_pty,
             cmd_rx,
             events_tx,
+            lease_guard,
+            on_transport_error,
         ));
         Self {
             writer: Some(SessionWriter { tx: cmd_tx }),
-            stream: Some(SessionStream { rx: events_rx }),
+            stream: Some(stream),
         }
     }
 }
@@ -81,6 +122,16 @@ impl TargetSession for TunneledSession {
     }
 }
 
+fn is_tonic_transport_status(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn driver(
     mut client: RpcClient,
@@ -91,7 +142,9 @@ async fn driver(
     shell_command: bool,
     allocate_pty: bool,
     cmd_rx: mpsc::Receiver<SessionCommand>,
-    events_tx: mpsc::UnboundedSender<SessionEvent>,
+    events_tx: mpsc::Sender<SessionEvent>,
+    _lease_guard: Option<Box<dyn Send>>,
+    mut on_transport_error: Option<Box<dyn FnOnce() + Send>>,
 ) {
     let (req_tx, req_rx) = mpsc::channel::<r::SessionRequest>(64);
     let outbound = ReceiverStream::new(req_rx);
@@ -99,11 +152,18 @@ async fn driver(
     let response = match client.open_session(Request::new(outbound)).await {
         Ok(resp) => resp.into_inner(),
         Err(status) => {
-            let _ = events_tx.send(SessionEvent::Stderr(
-                format!("open_session: {status}\n").into_bytes(),
-            ));
-            let _ = events_tx.send(SessionEvent::ExitStatus(255));
-            let _ = events_tx.send(SessionEvent::Eof);
+            if is_tonic_transport_status(&status)
+                && let Some(cb) = on_transport_error.take()
+            {
+                cb();
+            }
+            let _ = events_tx
+                .send(SessionEvent::Stderr(
+                    format!("open_session: {status}\n").into_bytes(),
+                ))
+                .await;
+            let _ = events_tx.send(SessionEvent::ExitStatus(255)).await;
+            let _ = events_tx.send(SessionEvent::Eof).await;
             return;
         }
     };
@@ -202,46 +262,76 @@ async fn driver(
     let mut uplink_done = false;
     loop {
         tokio::select! {
+            biased;
+            _ = events_tx.closed() => {
+                // Consumer dropped SessionStream; stop reading and abort uplink
+                // so the remote OpenSession stream closes immediately.
+                break;
+            }
             msg = response.message() => match msg {
                 Ok(Some(resp)) => match resp.msg {
                     Some(r::session_response::Msg::Started(_)) => {}
                     Some(r::session_response::Msg::Data(d)) => {
-                        let _ = events_tx.send(SessionEvent::Stdout(d.data));
+                        if events_tx.send(SessionEvent::Stdout(d.data)).await.is_err() {
+                            break;
+                        }
                     }
                     Some(r::session_response::Msg::Stderr(d)) => {
-                        let _ = events_tx.send(SessionEvent::Stderr(d.data));
+                        if events_tx.send(SessionEvent::Stderr(d.data)).await.is_err() {
+                            break;
+                        }
                     }
                     Some(r::session_response::Msg::ExitStatus(s)) => {
-                        let _ = events_tx.send(SessionEvent::ExitStatus(s.code));
+                        if events_tx.send(SessionEvent::ExitStatus(s.code)).await.is_err() {
+                            break;
+                        }
                     }
                     Some(r::session_response::Msg::ExitSignal(s)) => {
-                        let _ = events_tx.send(SessionEvent::ExitSignal(s.signal));
+                        if events_tx.send(SessionEvent::ExitSignal(s.signal)).await.is_err() {
+                            break;
+                        }
                     }
                     Some(r::session_response::Msg::Eof(_)) => {
-                        let _ = events_tx.send(SessionEvent::Eof);
+                        if events_tx.send(SessionEvent::Eof).await.is_err() {
+                            break;
+                        }
                     }
                     Some(r::session_response::Msg::Error(e)) => {
-                        if e.message.contains("[host key]") {
-                            let _ = events_tx.send(SessionEvent::HostKeyRejected {
-                                message: e.message,
-                            });
+                        let is_host_key = e.message.contains("[host key]")
+                            || (e.kind == r::ErrorKind::Authorization as i32
+                                && e.message.to_ascii_lowercase().contains("host key"));
+                        if is_host_key {
+                            let _ = events_tx
+                                .send(SessionEvent::HostKeyRejected { message: e.message })
+                                .await;
                         } else {
-                            let _ = events_tx.send(SessionEvent::Stderr(
-                                format!("{}\n", e.message).into_bytes(),
-                            ));
-                            let _ = events_tx.send(SessionEvent::ExitStatus(255));
+                            let _ = events_tx
+                                .send(SessionEvent::Stderr(
+                                    format!("{}\n", e.message).into_bytes(),
+                                ))
+                                .await;
+                            let _ = events_tx.send(SessionEvent::ExitStatus(255)).await;
                         }
                     }
                     None => {}
                 },
                 Ok(None) => {
-                    let _ = events_tx.send(SessionEvent::Eof);
+                    let _ = events_tx.send(SessionEvent::Eof).await;
                     break;
                 }
                 Err(status) => {
-                    let _ = events_tx.send(SessionEvent::Stderr(format!("session stream: {status}\n").into_bytes()));
-                    let _ = events_tx.send(SessionEvent::ExitStatus(255));
-                    let _ = events_tx.send(SessionEvent::Eof);
+                    if is_tonic_transport_status(&status)
+                        && let Some(cb) = on_transport_error.take()
+                    {
+                        cb();
+                    }
+                    let _ = events_tx
+                        .send(SessionEvent::Stderr(
+                            format!("session stream: {status}\n").into_bytes(),
+                        ))
+                        .await;
+                    let _ = events_tx.send(SessionEvent::ExitStatus(255)).await;
+                    let _ = events_tx.send(SessionEvent::Eof).await;
                     break;
                 }
             },

@@ -27,6 +27,8 @@ const DUPLEX_BUFFER_SIZE: usize = 1024 * 1024;
 pub struct InProcessRpcHarness {
     /// The gRPC client connected to the "remote daemon" server.
     pub client: XhoRpcClient<Channel>,
+    /// Owned tempdir backing the server config (auto-cleaned on drop).
+    _tempdir_guard: tempfile::TempDir,
     /// Path to the tempdir backing the server config (contains `server.toml`).
     pub tempdir: PathBuf,
     /// The config used by the remote daemon service.
@@ -41,13 +43,17 @@ impl InProcessRpcHarness {
     /// The stub server entry has alias `stub-target`, host `127.0.0.1`,
     /// port 22, user `testuser`, and key-based auth.
     pub async fn new() -> Self {
+        let dummy_key = std::env::temp_dir()
+            .join("xho-test-dummy-key")
+            .display()
+            .to_string();
         Self::with_servers(vec![ServerEntry {
             alias: "stub-target".to_string(),
             host: "127.0.0.1".to_string(),
             port: 22,
             user: "testuser".to_string(),
             auth: DirectAuth::Key {
-                identity_file: "/dev/null".to_string(),
+                identity_file: dummy_key,
             },
         }])
         .await
@@ -56,9 +62,12 @@ impl InProcessRpcHarness {
     /// Create a new harness with the given server entries available in the
     /// remote daemon's server config.
     pub async fn with_servers(servers: Vec<ServerEntry>) -> Self {
-        // Create a tempdir for the server config
-        let tempdir = std::env::temp_dir().join(format!("xho-test-{}", uuid()));
-        fs::create_dir_all(&tempdir).expect("failed to create tempdir");
+        // Create a tempdir for the server config (auto-cleaned on drop).
+        let tempdir_guard = tempfile::Builder::new()
+            .prefix("xho-test-")
+            .tempdir()
+            .expect("failed to create tempdir");
+        let tempdir = tempdir_guard.path().to_path_buf();
 
         // Write a server.toml with the given entries
         let server_config_path = tempdir.join("server.toml");
@@ -104,6 +113,7 @@ impl InProcessRpcHarness {
 
         Self {
             client,
+            _tempdir_guard: tempdir_guard,
             tempdir,
             config: harness_config,
         }
@@ -113,7 +123,7 @@ impl InProcessRpcHarness {
     pub async fn list_servers(&mut self) -> Vec<rpc::ServerEntry> {
         let response = self
             .client
-            .list_servers(rpc::ServerListRequest {})
+            .list_servers(rpc::ServerListRequest { refresh: false })
             .await
             .expect("ListServers RPC failed");
         response.into_inner().servers
@@ -281,13 +291,6 @@ impl InProcessRpcHarness {
     }
 }
 
-impl Drop for InProcessRpcHarness {
-    fn drop(&mut self) {
-        // Best-effort cleanup of the tempdir
-        let _ = fs::remove_dir_all(&self.tempdir);
-    }
-}
-
 /// A paired harness with two daemons: a "local" client and a "remote" server,
 /// both connected via duplex channels. This models the full local→remote
 /// daemon topology in a single process.
@@ -297,6 +300,8 @@ pub struct PairedRpcHarness {
     pub local_client: XhoRpcClient<Channel>,
     /// Client connected to the "remote daemon" service (for direct testing).
     pub remote_client: XhoRpcClient<Channel>,
+    _local_tempdir_guard: tempfile::TempDir,
+    _remote_tempdir_guard: tempfile::TempDir,
     /// Tempdir for the local daemon's server config.
     pub local_tempdir: PathBuf,
     /// Tempdir for the remote daemon's server config.
@@ -310,8 +315,11 @@ impl PairedRpcHarness {
     /// has an empty server config.
     pub async fn new(remote_servers: Vec<ServerEntry>) -> Self {
         // Set up remote daemon
-        let remote_tempdir = std::env::temp_dir().join(format!("xho-test-remote-{}", uuid()));
-        fs::create_dir_all(&remote_tempdir).expect("failed to create remote tempdir");
+        let remote_tempdir_guard = tempfile::Builder::new()
+            .prefix("xho-test-remote-")
+            .tempdir()
+            .expect("failed to create remote tempdir");
+        let remote_tempdir = remote_tempdir_guard.path().to_path_buf();
 
         let remote_server_config_path = remote_tempdir.join("server.toml");
         let remote_server_toml = build_server_toml(&remote_servers);
@@ -328,8 +336,11 @@ impl PairedRpcHarness {
         let remote_service = make_test_rpc_service(remote_config, remote_config_path);
 
         // Set up local daemon
-        let local_tempdir = std::env::temp_dir().join(format!("xho-test-local-{}", uuid()));
-        fs::create_dir_all(&local_tempdir).expect("failed to create local tempdir");
+        let local_tempdir_guard = tempfile::Builder::new()
+            .prefix("xho-test-local-")
+            .tempdir()
+            .expect("failed to create local tempdir");
+        let local_tempdir = local_tempdir_guard.path().to_path_buf();
 
         let local_server_config_path = local_tempdir.join("server.toml");
         fs::write(&local_server_config_path, "[defaults]\n")
@@ -371,16 +382,11 @@ impl PairedRpcHarness {
         Self {
             local_client,
             remote_client,
+            _local_tempdir_guard: local_tempdir_guard,
+            _remote_tempdir_guard: remote_tempdir_guard,
             local_tempdir,
             remote_tempdir,
         }
-    }
-}
-
-impl Drop for PairedRpcHarness {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.local_tempdir);
-        let _ = fs::remove_dir_all(&self.remote_tempdir);
     }
 }
 
@@ -433,15 +439,4 @@ fn build_server_toml(servers: &[ServerEntry]) -> String {
     }
 
     toml
-}
-
-/// Generate a short unique id for tempdir naming.
-fn uuid() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let tid = std::thread::current().id();
-    format!("{:x}-{:?}", nanos, tid)
 }

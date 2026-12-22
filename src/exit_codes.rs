@@ -185,7 +185,7 @@ mod tests {
             fn prop_cap_remote_exit_code_never_in_reserved_band(code in proptest::num::i32::ANY) {
                 let result = cap_remote_exit_code(code);
                 // Result must be in [0, 123] or exactly 125 (for negative inputs)
-                let valid = (result >= 0 && result <= 123) || result == EXIT_INTERNAL;
+                let valid = (0..=123).contains(&result) || result == EXIT_INTERNAL;
                 prop_assert!(
                     valid,
                     "cap_remote_exit_code({}) = {} is outside [0,123] ∪ {{125}}",

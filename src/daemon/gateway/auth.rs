@@ -15,15 +15,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
-use russh::MethodKind;
-use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, known_hosts, load_secret_key, ssh_key};
+use russh::client::{self, Handle};
+use russh::keys::{HashAlg, known_hosts, ssh_key};
 use sha1::Sha1;
 use tokio::time::timeout;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::config::{AppConfig, HostKeyPolicy, MfaConfig, default_known_hosts_path, expand_tilde};
+use crate::config::{HostKeyPolicy, MfaConfig, default_known_hosts_path, expand_tilde};
+use crate::daemon::ssh_transport::fetch_host_key_with_timeout;
+
+const DEFAULT_AUTH_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -110,47 +112,7 @@ pub fn parse_remote_target(input: &str) -> Result<RemoteTarget> {
 /// connection (no authentication). Used by the trust flows (`xho host trust`,
 /// `xho host add`) to display and record the offered key.
 pub async fn fetch_host_key(host: &str, port: u16) -> Result<ssh_key::PublicKey> {
-    use std::sync::Mutex;
-
-    struct CaptureHandler {
-        capture: Arc<Mutex<Option<ssh_key::PublicKey>>>,
-    }
-
-    impl client::Handler for CaptureHandler {
-        type Error = russh::Error;
-
-        async fn check_server_key(
-            &mut self,
-            server_public_key: &ssh_key::PublicKey,
-        ) -> Result<bool, Self::Error> {
-            *self.capture.lock().expect("host key mutex poisoned") =
-                Some(server_public_key.clone());
-            // Accept all keys — we capture and verify externally.
-            Ok(true)
-        }
-    }
-
-    let capture = Arc::new(Mutex::new(None));
-    let handler = CaptureHandler {
-        capture: capture.clone(),
-    };
-    let handle = timeout(
-        Duration::from_secs(10),
-        client::connect(Arc::new(client::Config::default()), (host, port), handler),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out connecting to {host}:{port}"))?
-    .with_context(|| format!("failed to connect to {host}:{port}"))?;
-
-    let host_key = capture
-        .lock()
-        .expect("host key mutex poisoned")
-        .clone()
-        .ok_or_else(|| anyhow!("server did not present a host key"))?;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "done", "en")
-        .await;
-    Ok(host_key)
+    fetch_host_key_with_timeout(host, port, Duration::from_secs(10)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +169,7 @@ pub fn inspect_known_host(
     public_key: &ssh_key::PublicKey,
     path: &Path,
 ) -> std::io::Result<KnownHostState> {
+    let _guard = KNOWN_HOSTS_LOCK.lock();
     let algorithm = public_key.algorithm().to_string();
     let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
     match known_hosts::check_known_hosts_path(host, port, public_key, path) {
@@ -331,8 +294,10 @@ pub fn replace_known_host(
     }
     std::fs::write(&tmp_path, payload)
         .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to replace {}", path.display()));
+    }
     Ok(())
 }
 
@@ -424,10 +389,6 @@ pub type SharedHostKeyRejection = Arc<std::sync::Mutex<Option<HostKeyRejection>>
 
 pub(crate) fn new_shared_rejection() -> SharedHostKeyRejection {
     Arc::new(std::sync::Mutex::new(None))
-}
-
-fn take_rejection(rejection: &SharedHostKeyRejection) -> Option<HostKeyRejection> {
-    rejection.lock().expect("host key mutex poisoned").take()
 }
 
 /// Decide whether to accept `public_key` for `host:port` under `policy`.
@@ -588,51 +549,57 @@ pub async fn trust_endpoint(
     connect_timeout: Duration,
     request: EndpointTrustRequest,
 ) -> Result<EndpointTrustOutcome> {
-    let key = timeout(connect_timeout, fetch_host_key(host, port))
-        .await
-        .map_err(|_| anyhow!("timed out fetching host key from {host}:{port}"))??;
+    let key = fetch_host_key_with_timeout(host, port, connect_timeout).await?;
     let algorithm = key.algorithm().to_string();
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-    if let Some(expected) = &request.fingerprint {
-        if expected != &fingerprint {
-            bail!("host key fingerprint mismatch: expected {expected}, offered {fingerprint}");
-        }
+    if let Some(expected) = &request.fingerprint
+        && expected != &fingerprint
+    {
+        bail!("host key fingerprint mismatch: expected {expected}, offered {fingerprint}");
     }
-    match inspect_known_host(host, port, &key, known_hosts_path)? {
-        KnownHostState::Known => Ok(EndpointTrustOutcome::Known {
-            algorithm,
-            fingerprint,
-        }),
-        KnownHostState::Unknown { .. } => {
-            if !request.accept_new {
-                return Ok(EndpointTrustOutcome::Unknown {
-                    algorithm,
-                    fingerprint,
-                });
-            }
-            trust_known_host(host, port, &key, known_hosts_path)?;
-            Ok(EndpointTrustOutcome::Added {
+    let host_owned = host.to_string();
+    let kh_path = known_hosts_path.to_path_buf();
+    let accept_new = request.accept_new;
+    let replace = request.replace;
+    tokio::task::spawn_blocking(move || {
+        match inspect_known_host(&host_owned, port, &key, &kh_path)? {
+            KnownHostState::Known => Ok(EndpointTrustOutcome::Known {
                 algorithm,
                 fingerprint,
-            })
-        }
-        KnownHostState::Changed {
-            known_fingerprint, ..
-        } => {
-            if !request.replace {
-                return Ok(EndpointTrustOutcome::Changed {
+            }),
+            KnownHostState::Unknown { .. } => {
+                if !accept_new {
+                    return Ok(EndpointTrustOutcome::Unknown {
+                        algorithm,
+                        fingerprint,
+                    });
+                }
+                trust_known_host(&host_owned, port, &key, &kh_path)?;
+                Ok(EndpointTrustOutcome::Added {
                     algorithm,
                     fingerprint,
-                    known_fingerprint,
-                });
+                })
             }
-            replace_known_host(host, port, &key, known_hosts_path)?;
-            Ok(EndpointTrustOutcome::Replaced {
-                algorithm,
-                fingerprint,
-            })
+            KnownHostState::Changed {
+                known_fingerprint, ..
+            } => {
+                if !replace {
+                    return Ok(EndpointTrustOutcome::Changed {
+                        algorithm,
+                        fingerprint,
+                        known_fingerprint,
+                    });
+                }
+                replace_known_host(&host_owned, port, &key, &kh_path)?;
+                Ok(EndpointTrustOutcome::Replaced {
+                    algorithm,
+                    fingerprint,
+                })
+            }
         }
-    }
+    })
+    .await
+    .context("known_hosts task panicked")?
 }
 
 /// Normalize identity_file and known_hosts_path, expanding ~ to the user's home.
@@ -684,18 +651,28 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &ssh_key::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        match verify_host_key(
-            &self.host,
-            self.port,
-            server_public_key,
-            &self.known_hosts_path,
-            self.policy,
-        ) {
-            Ok(()) => Ok(true),
-            Err(rejection) => {
-                *self.rejection.lock().expect("host key mutex poisoned") = Some(rejection);
+        let key = server_public_key.public_key();
+        let host = self.host.clone();
+        let port = self.port;
+        let known_hosts_path = self.known_hosts_path.clone();
+        let policy = self.policy;
+        let verify_result = tokio::task::spawn_blocking(move || {
+            verify_host_key(&host, port, &key, &known_hosts_path, policy)
+        })
+        .await;
+        match verify_result {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(rejection)) => {
+                *self
+                    .rejection
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(rejection);
+                Ok(false)
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, "host-key verification blocking task failed");
                 Ok(false)
             }
         }
@@ -703,84 +680,8 @@ impl client::Handler for ClientHandler {
 }
 
 // ---------------------------------------------------------------------------
-// SSH connection establishment
-// ---------------------------------------------------------------------------
-
-/// Open an SSH connection to host:port using the given AppConfig for timeout,
-/// keepalive, and host-key policy settings. Returns an opaque client handle.
-pub(crate) async fn connect_handle_with_known_hosts(
-    host: &str,
-    port: u16,
-    config: &AppConfig,
-    known_hosts_path: &Path,
-) -> Result<Handle<ClientHandler>> {
-    let client_config = client::Config {
-        // Keep idle transports (including jumpserver hops) alive with active
-        // keepalive pings rather than letting inactivity_timeout drop them.
-        keepalive_interval: Some(config.ssh.keepalive_interval),
-        inactivity_timeout: config.ssh.inactivity_timeout,
-        ..Default::default()
-    };
-    let rejection = new_shared_rejection();
-    let handler = ClientHandler::with_policy(
-        host,
-        port,
-        &known_hosts_path.display().to_string(),
-        config.ssh.host_key_policy,
-        rejection.clone(),
-    );
-    let connect = timeout(
-        config.ssh.connect_timeout,
-        client::connect(Arc::new(client_config), (host, port), handler),
-    );
-    match connect.await {
-        Err(_) => Err(anyhow!("timed out opening SSH connection")),
-        Ok(Err(error)) => match take_rejection(&rejection) {
-            Some(rejection) => Err(anyhow::Error::new(rejection)),
-            None => Err(error.into()),
-        },
-        Ok(Ok(handle)) => Ok(handle),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // SSH authentication helpers
 // ---------------------------------------------------------------------------
-
-/// Authenticate using a public key. If partial success with
-/// keyboard-interactive remaining (common for MFA), continue with
-/// keyboard-interactive flow using the MFA config or AuthPrompter.
-pub(crate) async fn authenticate_with_key(
-    handle: &mut Handle<ClientHandler>,
-    user: &str,
-    identity_file: &str,
-    gateway_name: &str,
-    mfa: Option<&MfaConfig>,
-    pubkey_accepted_algorithms: Option<&str>,
-    auth_prompter: Option<&AuthPrompter>,
-) -> Result<()> {
-    let key = load_secret_key(identity_file, None)
-        .with_context(|| format!("failed to load key {}", identity_file))?;
-    let hash_alg = preferred_rsa_hash(pubkey_accepted_algorithms, handle).await?;
-    let auth = handle
-        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
-        .await?;
-    if auth.success() {
-        return Ok(());
-    }
-    match auth {
-        AuthResult::Failure {
-            remaining_methods,
-            partial_success,
-        } if partial_success && remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
-            authenticate_keyboard_interactive(handle, user, gateway_name, mfa, auth_prompter)
-                .await?;
-            info!(user = %user, "SSH keyboard-interactive MFA succeeded");
-            Ok(())
-        }
-        _ => bail!("SSH publickey authentication failed for {}", user),
-    }
-}
 
 /// Authenticate using a plaintext password.
 pub(crate) async fn authenticate_with_password(
@@ -788,70 +689,16 @@ pub(crate) async fn authenticate_with_password(
     user: &str,
     password: &str,
 ) -> Result<()> {
-    let auth = handle.authenticate_password(user, password).await?;
+    let auth = timeout(
+        DEFAULT_AUTH_PHASE_TIMEOUT,
+        handle.authenticate_password(user, password),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out during SSH password authentication for {user}"))??;
     if auth.success() {
         return Ok(());
     }
     bail!("SSH password authentication failed for {}", user)
-}
-
-// ---------------------------------------------------------------------------
-// Keyboard-interactive (MFA) flow
-// ---------------------------------------------------------------------------
-
-async fn authenticate_keyboard_interactive(
-    handle: &mut Handle<ClientHandler>,
-    user: &str,
-    gateway_name: &str,
-    mfa: Option<&MfaConfig>,
-    auth_prompter: Option<&AuthPrompter>,
-) -> Result<()> {
-    let mut reply = handle
-        .authenticate_keyboard_interactive_start(user, Option::<String>::None)
-        .await?;
-    loop {
-        match reply {
-            KeyboardInteractiveAuthResponse::Success => return Ok(()),
-            KeyboardInteractiveAuthResponse::Failure { .. } => {
-                bail!(
-                    "SSH keyboard-interactive authentication failed for {}",
-                    user
-                )
-            }
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let mut responses = Vec::with_capacity(prompts.len());
-                for prompt in prompts {
-                    let response = if let Some(mfa) = mfa {
-                        if !mfa.totp_secret_base32.is_empty() {
-                            generate_totp(mfa)?
-                        } else if let Some(auth_prompter) = auth_prompter {
-                            auth_prompter(AuthPrompt {
-                                gateway_name: gateway_name.to_string(),
-                                message: prompt.prompt.to_string(),
-                                secret: !prompt.echo,
-                            })
-                            .await?
-                        } else {
-                            bail!("keyboard-interactive MFA requires an auth prompt handler")
-                        }
-                    } else if let Some(auth_prompter) = auth_prompter {
-                        auth_prompter(AuthPrompt {
-                            gateway_name: gateway_name.to_string(),
-                            message: prompt.prompt.to_string(),
-                            secret: !prompt.echo,
-                        })
-                        .await?
-                    } else {
-                        bail!("keyboard-interactive MFA requires an auth prompt handler")
-                    };
-                    responses.push(response);
-                }
-                reply = handle
-                    .authenticate_keyboard_interactive_respond(responses)
-                    .await?;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +708,7 @@ async fn authenticate_keyboard_interactive(
 /// Generate a TOTP code from the given MFA configuration.
 /// Only SHA-1 digest is supported (standard TOTP per RFC 6238).
 pub fn generate_totp(config: &MfaConfig) -> Result<String> {
-    if config.digest.to_ascii_lowercase() != "sha1" {
+    if !config.digest.eq_ignore_ascii_case("sha1") {
         bail!("only sha1 TOTP is supported");
     }
     if config.period == 0 {
@@ -895,30 +742,6 @@ pub fn generate_totp(config: &MfaConfig) -> Result<String> {
         value % modulo,
         width = config.digits as usize
     ))
-}
-
-// ---------------------------------------------------------------------------
-// RSA hash negotiation helper
-// ---------------------------------------------------------------------------
-
-async fn preferred_rsa_hash(
-    pubkey_accepted_algorithms: Option<&str>,
-    handle: &Handle<ClientHandler>,
-) -> Result<Option<HashAlg>> {
-    if wants_legacy_ssh_rsa(pubkey_accepted_algorithms) {
-        return Ok(None);
-    }
-    Ok(handle.best_supported_rsa_hash().await?.flatten())
-}
-
-fn wants_legacy_ssh_rsa(pubkey_accepted_algorithms: Option<&str>) -> bool {
-    let Some(value) = pubkey_accepted_algorithms else {
-        return false;
-    };
-    value
-        .split(',')
-        .map(str::trim)
-        .any(|item| item == "ssh-rsa" || item == "+ssh-rsa")
 }
 
 #[cfg(test)]

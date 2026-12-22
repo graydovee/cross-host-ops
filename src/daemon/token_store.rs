@@ -1,15 +1,16 @@
 //! Short-lived in-memory authorization tokens used by the bootstrap flow.
 //!
 //! A token is a 32-byte random value base64url-encoded (~43 chars). The raw
-//! token is shown to the caller exactly once at generation time; the store
-//! keeps only its SHA-256 hash (for O(1) lookup) and an 8-char prefix (for
-//! display and prefix-based invalidation). Tokens are entirely in-memory and
-//! are lost when the daemon restarts — `[server.remote] bootstrap_token` is
-//! the recovery path.
+//! token is shown to the caller exactly once at generation time (wrapped in
+//! [`Zeroizing`]); the store keeps only its SHA-256 hash (for O(1) lookup) and
+//! an 8-char prefix (for display and prefix-based invalidation). Tokens are
+//! entirely in-memory and are lost when the daemon restarts —
+//! `[server.remote] bootstrap_token` is the recovery path.
 //!
-//! Concurrency: `once` tokens are consumed atomically. `validate` holds the
-//! write lock for the whole "check TTL + mark consumed" path so concurrent
-//! callers cannot both win.
+//! Concurrency: `validate` uses a read-lock fast-path to reject unknown tokens
+//! without taking a write lock. For matching tokens, it acquires the write lock
+//! for the atomic "check TTL + mark consumed" transition so concurrent callers
+//! on a `once` token cannot both win.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
 const TOKEN_BYTES: usize = 32;
 const PREFIX_LEN: usize = 8;
@@ -41,6 +43,10 @@ impl TokenEntry {
         SystemTime::now() > self.expires_at
     }
 
+    pub fn is_stale(&self) -> bool {
+        self.is_expired() || (self.once && self.consumed)
+    }
+
     pub fn expires_at_rfc3339(&self) -> String {
         format_rfc3339_utc(self.expires_at)
     }
@@ -59,12 +65,17 @@ impl TokenStore {
         Self::default()
     }
 
-    /// Generate a fresh token, store its hash + metadata, and return the raw
-    /// token exactly once.
-    pub async fn generate(&self, ttl: Duration, once: bool, label: Option<String>) -> String {
-        let mut bytes = [0u8; TOKEN_BYTES];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        let token = URL_SAFE_NO_PAD.encode(bytes);
+    /// Generate a fresh token, sweep expired/consumed entries, store the new
+    /// token's hash + metadata, and return the raw token wrapped in [`Zeroizing`].
+    pub async fn generate(
+        &self,
+        ttl: Duration,
+        once: bool,
+        label: Option<String>,
+    ) -> Zeroizing<String> {
+        let mut bytes = Zeroizing::new([0u8; TOKEN_BYTES]);
+        rand::thread_rng().fill_bytes(bytes.as_mut());
+        let token = Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_ref()));
         let prefix = token.chars().take(PREFIX_LEN).collect();
         let hash = hex_sha256(token.as_bytes());
         let now = SystemTime::now();
@@ -79,81 +90,86 @@ impl TokenStore {
             created_at: now,
             label,
         };
-        self.0.write().await.insert(hash, entry);
+        let mut map = self.0.write().await;
+        sweep_stale(&mut map);
+        map.insert(hash, entry);
         token
     }
 
-    /// Validate a raw token. For `once` tokens, the first caller wins and the
-    /// token is marked consumed; subsequent callers return false. Expired
-    /// tokens are swept on access.
+    /// Validate a raw token. Uses a read-lock fast-path for unknown guesses so
+    /// brute-force attempts never contend on the write lock. For `once` tokens,
+    /// the first caller wins atomically under the write lock; expired and
+    /// consumed entries are swept on access.
     pub async fn validate(&self, raw: &str) -> bool {
         let hash = hex_sha256(raw.as_bytes());
+        // Read-lock fast-path: reject unknown or already-consumed/expired tokens
+        // without acquiring the write lock unless cleanup or state mutation is needed.
+        {
+            let map = self.0.read().await;
+            let Some(entry) = map.get(&hash) else {
+                return false;
+            };
+            if !entry.is_expired() && entry.once && entry.consumed {
+                return false;
+            }
+        }
+
         let mut map = self.0.write().await;
-        let Some(entry) = map.get_mut(&hash) else {
-            return false;
+        let result = match map.get_mut(&hash) {
+            None => false,
+            Some(entry) if entry.is_expired() => {
+                map.remove(&hash);
+                false
+            }
+            Some(entry) if entry.once && entry.consumed => false,
+            Some(entry) => {
+                if entry.once {
+                    entry.consumed = true;
+                }
+                true
+            }
         };
-        if entry.is_expired() {
-            let hash = hash.clone();
-            map.remove(&hash);
-            return false;
-        }
-        if entry.once && entry.consumed {
-            return false;
-        }
-        if entry.once {
-            entry.consumed = true;
-        }
-        true
+        // Sweep any other expired entries so memory stays bounded.
+        map.retain(|_, v| !v.is_expired());
+        result
     }
 
-    /// Invalidate by raw token, by full hash, or by 8-char prefix. Returns
-    /// true if anything was removed.
+    /// Invalidate by raw token, by full SHA-256 hex hash, or by 8-char prefix.
+    /// Returns `true` if anything was removed.
     pub async fn invalidate(&self, token_or_prefix: &str) -> bool {
         let mut map = self.0.write().await;
         let needle = token_or_prefix.trim();
-        // Try as raw token first (hash lookup).
+        if needle.is_empty() {
+            return false;
+        }
+        // 1. Try as raw token (SHA-256 hash lookup).
         let hash = hex_sha256(needle.as_bytes());
         if map.remove(&hash).is_some() {
             return true;
         }
-        // Fall back to prefix match.
-        let to_remove: Vec<String> = map
-            .iter()
-            .filter_map(|(k, v)| {
-                if v.prefix == needle {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let removed = !to_remove.is_empty();
-        for k in to_remove {
-            map.remove(&k);
+        // 2. Try as full hex SHA-256 hash directly (matches docstring).
+        let lower = needle.to_ascii_lowercase();
+        if lower.len() == 64 && map.remove(&lower).is_some() {
+            return true;
         }
-        removed
+        // 3. Fall back to 8-char prefix match.
+        let before = map.len();
+        map.retain(|_, v| v.prefix != needle);
+        map.len() != before
     }
 
     /// List all non-expired entries, sweeping expired ones as a side effect.
     pub async fn list(&self) -> Vec<TokenEntry> {
         let mut map = self.0.write().await;
-        let expired: Vec<String> = map
-            .iter()
-            .filter_map(|(k, v)| {
-                if v.is_expired() {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for k in expired {
-            map.remove(&k);
-        }
+        map.retain(|_, v| !v.is_expired());
         let mut entries: Vec<_> = map.values().cloned().collect();
-        entries.sort_by(|a, b| a.expires_at.cmp(&b.expires_at));
+        entries.sort_by_key(|a| a.expires_at);
         entries
     }
+}
+
+fn sweep_stale(map: &mut HashMap<String, TokenEntry>) {
+    map.retain(|_, v| !v.is_stale());
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -253,7 +269,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidate_by_prefix_then_by_full_token() {
+    async fn generate_sweeps_consumed_and_expired_tokens() {
+        let store = TokenStore::new();
+        let consumed = store.generate(Duration::from_secs(300), true, None).await;
+        assert!(store.validate(&consumed).await);
+        let _fresh = store.generate(Duration::from_secs(300), true, None).await;
+        let list = store.list().await;
+        assert_eq!(
+            list.len(),
+            1,
+            "consumed once token must be swept on generate"
+        );
+        assert!(!list[0].consumed);
+    }
+
+    #[tokio::test]
+    async fn invalidate_by_prefix_full_token_and_full_hash() {
         let store = TokenStore::new();
         let t = store.generate(Duration::from_secs(300), false, None).await;
         let prefix = t.chars().take(8).collect::<String>();
@@ -263,12 +294,18 @@ mod tests {
         let t2 = store.generate(Duration::from_secs(300), false, None).await;
         assert!(store.invalidate(&t2).await);
         assert!(!store.validate(&t2).await);
+
+        let t3 = store.generate(Duration::from_secs(300), false, None).await;
+        let full_hash = hex_sha256(t3.as_bytes());
+        assert!(store.invalidate(&full_hash).await);
+        assert!(!store.validate(&t3).await);
     }
 
     #[tokio::test]
     async fn invalidate_unknown_returns_false() {
         let store = TokenStore::new();
         assert!(!store.invalidate("deadbeef").await);
+        assert!(!store.invalidate("   ").await);
     }
 
     #[tokio::test]

@@ -1,20 +1,43 @@
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Result, anyhow};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::cli::tty::{self, set_raw_mode_stdin};
-use crate::config::AppConfig;
-use crate::exit_codes::cap_remote_exit_code;
+use crate::cli::args::OutputFormat;
+use crate::cli::tty::{self, ResizeWatcherGuard, set_raw_mode_stdin};
+use crate::exit_codes::{XhoError, cap_remote_exit_code};
+use crate::output::{CliEvent, CliOutputSink, OutputSink};
 use crate::protocol::rpc;
 use crate::types::{FlagIntent, should_use_interactive_mode};
 
 use super::client::{ClientAccess, connect_data_client};
 use super::prompt::{confirm_host_key, prompt_for_auth_input, prompt_for_confirmation};
+
+/// RAII guard that aborts a spawned background task on drop.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 
 /// Get the current terminal size as (cols, rows).
 /// Falls back to (80, 24) if the terminal size cannot be determined.
@@ -45,33 +68,6 @@ fn raw_mode_diagnostic_bytes(message: &str) -> Vec<u8> {
     bytes
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_mode_diagnostic_bytes_uses_carriage_return_newline() {
-        assert_eq!(
-            raw_mode_diagnostic_bytes("warning: target matched"),
-            b"warning: target matched\r\n".to_vec()
-        );
-    }
-
-    #[test]
-    fn raw_mode_diagnostic_bytes_normalizes_multiline_messages() {
-        assert_eq!(
-            raw_mode_diagnostic_bytes("first\nsecond\r\nthird\r"),
-            b"first\r\nsecond\r\nthird\r\n".to_vec()
-        );
-    }
-
-    #[test]
-    fn raw_mode_diagnostic_bytes_skips_empty_messages() {
-        assert!(raw_mode_diagnostic_bytes("").is_empty());
-        assert!(raw_mode_diagnostic_bytes("\n\r").is_empty());
-    }
-}
-
 fn write_raw_mode_diagnostic(message: &str) -> Result<()> {
     let bytes = raw_mode_diagnostic_bytes(message);
     if bytes.is_empty() {
@@ -84,15 +80,32 @@ fn write_raw_mode_diagnostic(message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write raw output bytes, returning `Ok(true)` if the stream hit `BrokenPipe`
+/// so callers (e.g. `xho exec host cat big | head -n 1`) can exit cleanly
+/// without emitting an ugly broken-pipe error.
+fn write_stream_bytes(mut writer: impl Write, data: &[u8]) -> Result<bool> {
+    match writer.write_all(data).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Detect whether a `--` separator was used between the target and the first cmd token.
-///
-/// Scans `std::env::args_os()` for a literal `--` immediately after the target
-/// positional argument, skipping known value-taking options (`--timeout`, `--shell`).
 pub(crate) fn detect_double_dash_separator(target: &str) -> bool {
-    let raw_args: Vec<_> = env::args_os().collect();
+    let raw_args: Vec<OsString> = env::args_os().collect();
+    detect_double_dash_in_args(&raw_args, target)
+}
+
+/// Pure, testable double-dash detector operating on an explicit argv slice.
+///
+/// Handles both `--flag value` and `--flag=value` forms for global (`--output`)
+/// and subcommand (`--timeout`, `--shell`) options without misidentifying a
+/// target named `"exec"`.
+pub(crate) fn detect_double_dash_in_args(raw_args: &[OsString], target: &str) -> bool {
     let target_os = OsStr::new(target);
 
-    // Find the position of "exec" subcommand in raw args (skip global options).
+    // Locate the `exec` subcommand after any global flags before it.
     let mut i = 1;
     let mut exec_pos = None;
     while i < raw_args.len() {
@@ -105,13 +118,17 @@ pub(crate) fn detect_double_dash_separator(target: &str) -> bool {
             i += 2;
             continue;
         }
+        if arg.to_string_lossy().starts_with("--output=") {
+            i += 1;
+            continue;
+        }
         i += 1;
     }
     let Some(exec_pos) = exec_pos else {
         return false;
     };
 
-    // Scan tokens after "exec" to find the target positional argument.
+    // Scan tokens after `exec` to find the target positional argument.
     let mut j = exec_pos + 1;
     while j < raw_args.len() {
         let arg = &raw_args[j];
@@ -122,55 +139,77 @@ pub(crate) fn detect_double_dash_separator(target: &str) -> bool {
             j += 2;
             continue;
         }
-        if arg.to_string_lossy().starts_with('-') {
+        let lossy = arg.to_string_lossy();
+        if lossy.starts_with("--timeout=") || lossy.starts_with("--shell=") {
+            j += 1;
+            continue;
+        }
+        if lossy.starts_with('-') {
             j += 1;
             continue;
         }
         if arg == target_os {
             return raw_args
                 .get(j + 1)
-                .map(|a| a == OsStr::new("--"))
-                .unwrap_or(false);
+                .is_some_and(|next| next == OsStr::new("--"));
         }
         return false;
     }
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_command(
-    target: String,
-    argv: Vec<String>,
-    shell_command: bool,
-    resolved_tty: bool,
-    tty_intent: FlagIntent,
-    resolved_stdin: bool,
-    stdin_intent: FlagIntent,
-    timeout_ms: u64,
-    shell: Option<String>,
-    no_shell: bool,
-    _config: &AppConfig,
-    yes: bool,
-) -> Result<i32> {
-    // Pass raw CLI flags to daemon; daemon resolves effective shell from server.toml.
-    let cli_shell = shell.unwrap_or_default();
+pub(crate) struct ExecRunOptions {
+    pub target: String,
+    pub argv: Vec<String>,
+    pub shell_command: bool,
+    pub resolved_tty: bool,
+    pub tty_intent: FlagIntent,
+    pub resolved_stdin: bool,
+    pub stdin_intent: FlagIntent,
+    pub timeout_ms: u64,
+    pub shell: Option<String>,
+    pub no_shell: bool,
+    pub yes: bool,
+    pub output_format: OutputFormat,
+}
 
-    // Check if we should use interactive mode (all 4 conditions must be true).
+pub(crate) async fn run_command(opts: ExecRunOptions) -> Result<i32> {
+    let ExecRunOptions {
+        target,
+        argv,
+        shell_command,
+        resolved_tty,
+        tty_intent,
+        resolved_stdin,
+        stdin_intent,
+        timeout_ms,
+        shell,
+        no_shell,
+        yes,
+        output_format,
+    } = opts;
+    let cli_shell = shell.unwrap_or_default();
+    let sink = CliOutputSink::for_format(output_format);
+
+    // Interactive raw PTY mode only engages in text mode when all 4 TTY
+    // conditions hold; JSON mode always stays on the structured NDJSON path.
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = io::stdout().is_terminal();
 
-    if should_use_interactive_mode(resolved_tty, resolved_stdin, stdin_is_tty, stdout_is_tty) {
-        return run_interactive(
+    if !sink.is_json()
+        && should_use_interactive_mode(resolved_tty, resolved_stdin, stdin_is_tty, stdout_is_tty)
+    {
+        return run_interactive(InteractiveRunOptions {
             target,
             argv,
             shell_command,
             timeout_ms,
-            cli_shell,
+            shell: cli_shell,
             no_shell,
             tty_intent,
             stdin_intent,
             yes,
-        )
+        })
         .await;
     }
 
@@ -181,7 +220,7 @@ pub(crate) async fn run_command(
         (0, 0)
     };
 
-    // Batch execution path.
+    // Batch / NDJSON execution path.
     let mut client = connect_data_client(ClientAccess::AutoStart).await?;
 
     let (tx, rx) = mpsc::channel(8);
@@ -207,17 +246,16 @@ pub(crate) async fn run_command(
 
     let response = client.execute(ReceiverStream::new(rx)).await?;
     let mut stream = response.into_inner();
-    let mut exit_code = 1;
-    let mut stdin_spawned = false;
+    let mut exit_code: Option<i32> = None;
+    let mut broken_pipe = false;
+    let mut _stdin_guard: Option<AbortOnDrop> = None;
 
     loop {
         let message = match stream.message().await {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(e) => {
-                return Err(
-                    crate::exit_codes::XhoError::Internal(format!("connection lost: {e}")).into(),
-                );
+                return Err(XhoError::Internal(format!("connection lost: {e}")).into());
             }
         };
         match message
@@ -227,10 +265,9 @@ pub(crate) async fn run_command(
             rpc::execute_response::Event::Started(_) => {
                 // Start forwarding stdin only after review/confirmation/host-key
                 // prompts have completed so prompts never race with piped stdin.
-                if resolved_stdin && !stdin_spawned {
-                    stdin_spawned = true;
+                if resolved_stdin && _stdin_guard.is_none() {
                     let stdin_tx = tx.clone();
-                    tokio::spawn(async move {
+                    _stdin_guard = Some(AbortOnDrop::new(tokio::spawn(async move {
                         let mut tokio_stdin = tokio::io::stdin();
                         let mut buf = [0u8; 4096];
                         loop {
@@ -259,19 +296,40 @@ pub(crate) async fn run_command(
                                 Err(_) => break,
                             }
                         }
-                    });
+                    })));
                 }
             }
             rpc::execute_response::Event::Stdout(chunk) => {
-                io::stdout().write_all(&chunk.data)?;
-                io::stdout().flush()?;
+                if sink.is_json() {
+                    sink.emit(&CliEvent::stdout(&chunk.data));
+                } else if write_stream_bytes(io::stdout(), &chunk.data)? {
+                    broken_pipe = true;
+                    break;
+                }
             }
             rpc::execute_response::Event::Stderr(chunk) => {
-                io::stderr().write_all(&chunk.data)?;
-                io::stderr().flush()?;
+                if sink.is_json() {
+                    sink.emit(&CliEvent::stderr(&chunk.data));
+                } else if write_stream_bytes(io::stderr(), &chunk.data)? {
+                    broken_pipe = true;
+                    break;
+                }
             }
-            rpc::execute_response::Event::ReviewResult(_result) => {}
+            rpc::execute_response::Event::ReviewResult(result) => {
+                if sink.is_json() {
+                    sink.emit(&CliEvent::ReviewResult {
+                        action: result.action,
+                        reason: result.reason,
+                    });
+                }
+            }
             rpc::execute_response::Event::ConfirmRequired(confirm) => {
+                if sink.is_json() {
+                    sink.emit(&CliEvent::ConfirmRequired {
+                        execution_id: confirm.execution_id.clone(),
+                        reason: confirm.reason.clone(),
+                    });
+                }
                 let allow = prompt_for_confirmation(&confirm.reason, yes)?;
                 tx.send(rpc::ExecuteRequest {
                     request: Some(rpc::execute_request::Request::Confirm(
@@ -285,14 +343,19 @@ pub(crate) async fn run_command(
                 .map_err(|_| anyhow!("failed to send confirmation request"))?;
             }
             rpc::execute_response::Event::AuthPrompt(prompt) => {
+                if sink.is_json() {
+                    sink.emit(&CliEvent::AuthPrompt {
+                        prompt_id: prompt.prompt_id.clone(),
+                        target_label: prompt.target_label.clone(),
+                        kind: prompt.kind.clone(),
+                        secret: prompt.secret,
+                        message: prompt.message.clone(),
+                    });
+                }
                 let value = if prompt.kind == "host_key" {
                     if yes {
-                        // -y approves unknown host keys (changed keys are
-                        // still refused).
                         "y".to_string()
                     } else {
-                        // Confirm on the controlling terminal: stdin may be
-                        // a pipe carrying the exec payload.
                         match confirm_host_key(&prompt.message, false) {
                             Ok(true) => "y".to_string(),
                             Ok(false) | Err(_) => "n".to_string(),
@@ -309,11 +372,11 @@ pub(crate) async fn run_command(
                 .map_err(|_| anyhow!("failed to send auth input request"))?;
             }
             rpc::execute_response::Event::ExitStatus(status) => {
-                exit_code = status.code;
+                exit_code = Some(status.code);
                 break;
             }
             rpc::execute_response::Event::Info(info) => {
-                eprintln!("{}", info.message);
+                sink.emit(&CliEvent::info(info.message));
             }
             rpc::execute_response::Event::Error(error) => {
                 return Err(super::classify_daemon_error_kind(
@@ -325,20 +388,34 @@ pub(crate) async fn run_command(
         }
     }
 
-    // Exit code 124 from the daemon means timeout fired. If the client
-    // requested a timeout, pass 124 through directly (it's xho's own
-    // semantic, not a remote process exit code). Otherwise cap normally.
-    if exit_code == 124 && timeout_ms > 0 {
-        Ok(124)
+    if broken_pipe {
+        sink.finish();
+        return Ok(0);
+    }
+
+    let raw_code = exit_code.ok_or_else(|| {
+        XhoError::Internal("execution stream ended unexpectedly without exit status".to_string())
+    })?;
+    let final_code = resolve_final_exit_code(raw_code, timeout_ms);
+    if sink.is_json() {
+        sink.emit(&CliEvent::exit_status(final_code));
+    }
+    sink.finish();
+    Ok(final_code)
+}
+
+fn resolve_final_exit_code(raw_code: i32, timeout_ms: u64) -> i32 {
+    // Exit code 124 from the daemon when `--timeout` was requested is xho's
+    // documented timeout sentinel; all other remote exit codes are capped to
+    // 0..=123 so they never collide with xho's reserved 124..=127 band.
+    if raw_code == 124 && timeout_ms > 0 {
+        124
     } else {
-        Ok(cap_remote_exit_code(exit_code))
+        cap_remote_exit_code(raw_code)
     }
 }
 
-/// Run a command in interactive PTY mode with raw terminal, bidirectional
-/// byte streaming, and SIGWINCH forwarding.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interactive(
+struct InteractiveRunOptions {
     target: String,
     argv: Vec<String>,
     shell_command: bool,
@@ -348,11 +425,24 @@ pub(crate) async fn run_interactive(
     tty_intent: FlagIntent,
     stdin_intent: FlagIntent,
     yes: bool,
-) -> Result<i32> {
-    // Step 1: Get initial terminal size.
+}
+
+/// Run a command in interactive PTY mode with raw terminal, bidirectional
+/// byte streaming, and SIGWINCH/resize forwarding.
+async fn run_interactive(opts: InteractiveRunOptions) -> Result<i32> {
+    let InteractiveRunOptions {
+        target,
+        argv,
+        shell_command,
+        timeout_ms,
+        shell,
+        no_shell,
+        tty_intent,
+        stdin_intent,
+        yes,
+    } = opts;
     let (cols, rows) = get_terminal_size();
 
-    // Step 2: Connect to daemon and send StartRequest with interactive=true.
     let mut client = connect_data_client(ClientAccess::AutoStart).await?;
     let (tx, rx) = mpsc::channel(32);
     tx.send(rpc::ExecuteRequest {
@@ -381,25 +471,18 @@ pub(crate) async fn run_interactive(
     // Defer entering raw mode and spawning stdin/resize tasks until the daemon
     // confirms Started (after review, confirmation, and host-key prompts).
     let mut _raw_guard: Option<crate::cli::tty::RawModeGuard> = None;
-    let mut stdin_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut sigwinch_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut _stdin_guard: Option<AbortOnDrop> = None;
+    let mut _resize_watcher_guard: Option<ResizeWatcherGuard> = None;
+    let mut _resize_forward_guard: Option<AbortOnDrop> = None;
 
-    // Process response stream — write stdout/stderr, handle prompts & exit.
-    let mut exit_code = 1;
+    let mut exit_code: Option<i32> = None;
+    let mut broken_pipe = false;
     loop {
         let message = match stream.message().await {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(e) => {
-                if let Some(t) = stdin_task.take() {
-                    t.abort();
-                }
-                if let Some(t) = sigwinch_task.take() {
-                    t.abort();
-                }
-                return Err(
-                    crate::exit_codes::XhoError::Internal(format!("connection lost: {e}")).into(),
-                );
+                return Err(XhoError::Internal(format!("connection lost: {e}")).into());
             }
         };
         match message
@@ -410,7 +493,7 @@ pub(crate) async fn run_interactive(
                 if _raw_guard.is_none() {
                     _raw_guard = Some(set_raw_mode_stdin()?);
                     let stdin_tx = tx.clone();
-                    stdin_task = Some(tokio::spawn(async move {
+                    _stdin_guard = Some(AbortOnDrop::new(tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let mut stdin = tokio::io::stdin();
                         loop {
@@ -431,12 +514,12 @@ pub(crate) async fn run_interactive(
                                 Err(_) => break,
                             }
                         }
-                    }));
+                    })));
 
                     let (resize_notice_tx, mut resize_notice_rx) = mpsc::channel::<(u16, u16)>(8);
-                    tty::spawn_resize_watcher(resize_notice_tx);
+                    _resize_watcher_guard = Some(tty::spawn_resize_watcher(resize_notice_tx));
                     let resize_rpc_tx = tx.clone();
-                    sigwinch_task = Some(tokio::spawn(async move {
+                    _resize_forward_guard = Some(AbortOnDrop::new(tokio::spawn(async move {
                         while let Some((cols, rows)) = resize_notice_rx.recv().await {
                             let msg = rpc::ExecuteRequest {
                                 request: Some(rpc::execute_request::Request::WindowResize(
@@ -450,28 +533,26 @@ pub(crate) async fn run_interactive(
                                 break;
                             }
                         }
-                    }));
+                    })));
                 }
             }
             rpc::execute_response::Event::Stdout(chunk) => {
-                io::stdout().write_all(&chunk.data)?;
-                io::stdout().flush()?;
+                if write_stream_bytes(io::stdout(), &chunk.data)? {
+                    broken_pipe = true;
+                    break;
+                }
             }
             rpc::execute_response::Event::Stderr(chunk) => {
-                io::stderr().write_all(&chunk.data)?;
-                io::stderr().flush()?;
+                if write_stream_bytes(io::stderr(), &chunk.data)? {
+                    broken_pipe = true;
+                    break;
+                }
             }
             rpc::execute_response::Event::ExitStatus(status) => {
-                exit_code = status.code;
+                exit_code = Some(status.code);
                 break;
             }
             rpc::execute_response::Event::Error(error) => {
-                if let Some(t) = stdin_task.take() {
-                    t.abort();
-                }
-                if let Some(t) = sigwinch_task.take() {
-                    t.abort();
-                }
                 return Err(super::classify_daemon_error_kind(
                     rpc::ErrorKind::try_from(error.kind).unwrap_or(rpc::ErrorKind::Unspecified),
                     &error.message,
@@ -523,15 +604,84 @@ pub(crate) async fn run_interactive(
         }
     }
 
-    if let Some(t) = stdin_task.take() {
-        t.abort();
+    if broken_pipe {
+        return Ok(0);
     }
-    if let Some(t) = sigwinch_task.take() {
-        t.abort();
+
+    let raw_code = exit_code.ok_or_else(|| {
+        XhoError::Internal("interactive stream ended unexpectedly without exit status".to_string())
+    })?;
+    Ok(resolve_final_exit_code(raw_code, timeout_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
     }
-    if exit_code == 124 && timeout_ms > 0 {
-        Ok(124)
-    } else {
-        Ok(cap_remote_exit_code(exit_code))
+
+    #[test]
+    fn raw_mode_diagnostic_bytes_uses_carriage_return_newline() {
+        assert_eq!(
+            raw_mode_diagnostic_bytes("warning: target matched"),
+            b"warning: target matched\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn raw_mode_diagnostic_bytes_normalizes_multiline_messages() {
+        assert_eq!(
+            raw_mode_diagnostic_bytes("first\nsecond\r\nthird\r"),
+            b"first\r\nsecond\r\nthird\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn raw_mode_diagnostic_bytes_skips_empty_messages() {
+        assert!(raw_mode_diagnostic_bytes("").is_empty());
+        assert!(raw_mode_diagnostic_bytes("\n\r").is_empty());
+    }
+
+    #[test]
+    fn detect_double_dash_handles_equals_flags_and_target_named_exec() {
+        assert!(detect_double_dash_in_args(
+            &os_args(&["xho", "--output=json", "exec", "web01", "--", "ls", "-la"]),
+            "web01"
+        ));
+        assert!(detect_double_dash_in_args(
+            &os_args(&[
+                "xho",
+                "--output",
+                "json",
+                "exec",
+                "--timeout=30s",
+                "--shell=bash",
+                "exec",
+                "--",
+                "echo",
+                "hi"
+            ]),
+            "exec"
+        ));
+        assert!(!detect_double_dash_in_args(
+            &os_args(&["xho", "exec", "web01", "ls -la"]),
+            "web01"
+        ));
+    }
+
+    #[test]
+    fn write_stream_bytes_treats_broken_pipe_as_clean_stop() {
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_stream_bytes(BrokenWriter, b"hello").unwrap());
     }
 }

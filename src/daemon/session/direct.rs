@@ -10,183 +10,23 @@
 // conflict) and is driven through control/stdin channels; trait methods send a
 // control message and await the result.
 
-use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::Result;
 use russh::Channel;
 use russh::ChannelId;
 use russh::ChannelMsg;
-use russh::Sig;
-use russh::client::{self};
-use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
+use russh::client;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-use crate::config::{AppConfig, DirectAuth};
-use crate::daemon::gateway::auth::{SharedHostKeyRejection, new_shared_rejection, verify_host_key};
+use crate::daemon::ssh_transport::ChannelExitMap;
 
-use super::{SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession};
-
-/// Per-channel exit codes captured by [`ClientHandler`] (reliable fallback when
-/// `channel.wait()` drops `ExitStatus` due to buffer pressure, isolated per
-/// `ChannelId` so concurrent sessions on a pooled SSH connection never race).
-pub(crate) type ChannelExitMap = Arc<Mutex<HashMap<ChannelId, u32>>>;
-
-/// Open+authenticate a russh client handle for a direct SSH target.
-///
-/// Returns the handle plus a per-channel exit-code map that [`ClientHandler`]
-/// populates via the `exit_status` / `exit_signal` callbacks.
-pub(crate) async fn connect_authenticated(
-    host: &str,
-    port: u16,
-    user: &str,
-    auth: &DirectAuth,
-    config: &AppConfig,
-    known_hosts_path: &std::path::Path,
-) -> Result<(client::Handle<ClientHandler>, ChannelExitMap)> {
-    let exit_codes = Arc::new(Mutex::new(HashMap::new()));
-    let rejection = new_shared_rejection();
-    let handler = ClientHandler {
-        exit_codes: exit_codes.clone(),
-        host: host.to_string(),
-        port,
-        known_hosts_path: known_hosts_path.to_path_buf(),
-        policy: config.ssh.host_key_policy,
-        rejection: rejection.clone(),
-    };
-    let mut handle = connect_handle(host, port, config, handler, rejection).await?;
-    match auth {
-        DirectAuth::Key { identity_file } => {
-            authenticate_with_key(&mut handle, user, identity_file).await?;
-        }
-        DirectAuth::Password { password } => {
-            authenticate_with_password(&mut handle, user, password).await?;
-        }
-        DirectAuth::None | DirectAuth::ReverseProxy => {
-            anyhow::bail!("direct SSH requires key or password auth");
-        }
-    }
-    Ok((handle, exit_codes))
-}
-
-/// russh client handler enforcing the configured host-key policy and
-/// capturing each channel's exit status.
-pub(crate) struct ClientHandler {
-    exit_codes: ChannelExitMap,
-    host: String,
-    port: u16,
-    known_hosts_path: PathBuf,
-    policy: crate::config::HostKeyPolicy,
-    rejection: SharedHostKeyRejection,
-}
-
-impl client::Handler for ClientHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        key: &russh::keys::ssh_key::PublicKey,
-    ) -> Result<bool, Self::Error> {
-        match verify_host_key(
-            &self.host,
-            self.port,
-            key,
-            &self.known_hosts_path,
-            self.policy,
-        ) {
-            Ok(()) => Ok(true),
-            Err(rejection) => {
-                *self.rejection.lock().expect("host key mutex poisoned") = Some(rejection);
-                Ok(false)
-            }
-        }
-    }
-
-    async fn exit_status(
-        &mut self,
-        channel: ChannelId,
-        exit_status: u32,
-        _session: &mut russh::client::Session,
-    ) -> Result<(), Self::Error> {
-        if let Ok(mut map) = self.exit_codes.lock() {
-            map.insert(channel, exit_status);
-        }
-        Ok(())
-    }
-
-    async fn exit_signal(
-        &mut self,
-        channel: ChannelId,
-        _signal_name: Sig,
-        _core_dumped: bool,
-        _error_message: &str,
-        _lang_tag: &str,
-        _session: &mut russh::client::Session,
-    ) -> Result<(), Self::Error> {
-        if let Ok(mut map) = self.exit_codes.lock() {
-            map.insert(channel, 255);
-        }
-        Ok(())
-    }
-}
-
-async fn connect_handle(
-    host: &str,
-    port: u16,
-    config: &AppConfig,
-    handler: ClientHandler,
-    rejection: SharedHostKeyRejection,
-) -> Result<client::Handle<ClientHandler>> {
-    let client_config = client::Config {
-        keepalive_interval: Some(config.ssh.keepalive_interval),
-        inactivity_timeout: config.ssh.inactivity_timeout,
-        ..Default::default()
-    };
-    let connect = timeout(
-        config.ssh.connect_timeout,
-        client::connect(Arc::new(client_config), (host, port), handler),
-    );
-    match connect.await {
-        Err(_) => anyhow::bail!("timed out opening SSH connection to {host}:{port}"),
-        Ok(Err(error)) => match rejection.lock().expect("host key mutex poisoned").take() {
-            Some(rejection) => Err(anyhow::Error::new(rejection)),
-            None => Err(error.into()),
-        },
-        Ok(Ok(handle)) => Ok(handle),
-    }
-}
-
-async fn authenticate_with_key(
-    handle: &mut client::Handle<ClientHandler>,
-    user: &str,
-    identity_file: &str,
-) -> Result<()> {
-    let key = load_secret_key(identity_file, None)
-        .map_err(|e| anyhow::anyhow!("failed to load key {identity_file}: {e}"))?;
-    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-    let authed = handle
-        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
-        .await?;
-    if !authed.success() {
-        anyhow::bail!("SSH publickey authentication failed for {user}");
-    }
-    Ok(())
-}
-
-async fn authenticate_with_password(
-    handle: &mut client::Handle<ClientHandler>,
-    user: &str,
-    password: &str,
-) -> Result<()> {
-    let authed = handle.authenticate_password(user, password).await?;
-    if !authed.success() {
-        anyhow::bail!("SSH password authentication failed for {user}");
-    }
-    Ok(())
-}
+use super::{
+    SessionCommand, SessionEvent, SessionStream, SessionWriter, TargetSession,
+    session_event_channel,
+};
 
 // -----------------------------------------------------------------------
 // Session: writer/stream halves over a pooled channel
@@ -215,20 +55,32 @@ impl DirectSshSession {
         on_done: Box<dyn FnOnce() + Send>,
     ) -> Self {
         let channel_id = channel.id();
-        if let Ok(mut map) = exit_codes.lock() {
-            map.remove(&channel_id);
-        }
+        exit_codes.lock().remove(&channel_id);
         // Commands and stdin payload deliberately share ONE ordered channel:
         // the API contract is "start before data, data before eof". Two
         // separate channels consumed by `select!` reorder messages at random —
         // data or eof can reach the SSH channel before the exec / subsystem
         // request, hanging the session or dropping stdin.
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let (events_tx, stream) = session_event_channel();
+        let aborted = CancellationToken::new();
+        let reader_done = CancellationToken::new();
 
         let (read_half, write_half) = channel.split();
-        let writer = tokio::spawn(write_driver(write_half, cmd_rx));
-        let reader = tokio::spawn(read_driver(read_half, events_tx, exit_codes, channel_id));
+        let writer = tokio::spawn(write_driver(
+            write_half,
+            cmd_rx,
+            aborted.clone(),
+            reader_done.clone(),
+        ));
+        let reader = tokio::spawn(read_driver(
+            read_half,
+            events_tx,
+            exit_codes,
+            channel_id,
+            aborted,
+            reader_done,
+        ));
         tokio::spawn(async move {
             let _ = writer.await;
             let _ = reader.await;
@@ -237,7 +89,7 @@ impl DirectSshSession {
 
         Self {
             writer: Some(SessionWriter { tx: cmd_tx }),
-            stream: Some(SessionStream { rx: events_rx }),
+            stream: Some(stream),
         }
     }
 }
@@ -255,97 +107,152 @@ impl TargetSession for DirectSshSession {
 /// channel. Parking here (remote window exhausted because the peer stopped
 /// reading stdin) pauses stdin only — the read driver keeps consuming output,
 /// which is exactly what lets the peer eventually resume.
+///
+/// When the consumer drops `SessionStream` (`aborted`), sends
+/// `SSH_MSG_CHANNEL_CLOSE` with a bounded timeout so the remote process exits
+/// and the pooled SSH handle lease is returned promptly.
 async fn write_driver(
     write_half: russh::ChannelWriteHalf<client::Msg>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    aborted: CancellationToken,
+    reader_done: CancellationToken,
 ) {
     let mut stdin_open = true;
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            SessionCommand::Pty {
-                term,
-                cols,
-                rows,
-                modes,
-                reply,
-            } => {
-                let r = write_half
-                    .request_pty(true, &term, cols, rows, 0, 0, &modes)
-                    .await;
-                let _ = reply.send(r.map_err(Into::into));
+    let mut cmd_closed = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = aborted.cancelled() => {
+                let _ = timeout(Duration::from_secs(2), write_half.close()).await;
+                break;
             }
-            SessionCommand::Env { key, value, reply } => {
-                let r = write_half.set_env(true, key, value).await;
-                let _ = reply.send(r.map_err(Into::into));
+            _ = reader_done.cancelled() => {
+                break;
             }
-            SessionCommand::Exec { command, reply } => {
-                let r = write_half.exec(true, command).await;
-                let _ = reply.send(r.map_err(Into::into));
-            }
-            SessionCommand::ExecDirect { reply, .. } | SessionCommand::ExecShell { reply, .. } => {
-                let _ = reply.send(Err(super::unsupported("direct/shell argv exec")));
-            }
-            SessionCommand::Shell { reply } => {
-                let r = write_half.request_shell(true).await;
-                let _ = reply.send(r.map_err(Into::into));
-            }
-            SessionCommand::Subsystem { name, reply } => {
-                let r = write_half.request_subsystem(true, name).await;
-                let _ = reply.send(r.map_err(Into::into));
-            }
-            SessionCommand::Resize { cols, rows } => {
-                let _ = write_half.window_change(cols, rows, 0, 0).await;
-            }
-            SessionCommand::Signal { signal } => {
-                let _ = write_half.signal(parse_sig(&signal)).await;
-            }
-            SessionCommand::Eof => {
-                let _ = write_half.eof().await;
-                stdin_open = false;
-            }
-            SessionCommand::Data { bytes } if stdin_open => {
-                if write_half.data(Cursor::new(bytes)).await.is_err() {
-                    break;
+            cmd = cmd_rx.recv(), if !cmd_closed => match cmd {
+                Some(SessionCommand::Pty {
+                    term,
+                    cols,
+                    rows,
+                    modes,
+                    reply,
+                }) => {
+                    let r = write_half
+                        .request_pty(true, &term, cols, rows, 0, 0, &modes)
+                        .await;
+                    let _ = reply.send(r.map_err(Into::into));
                 }
-            }
-            SessionCommand::Data { .. } => {}
+                Some(SessionCommand::Env { key, value, reply }) => {
+                    let r = write_half.set_env(true, key, value).await;
+                    let _ = reply.send(r.map_err(Into::into));
+                }
+                Some(SessionCommand::Exec { command, reply }) => {
+                    let r = write_half.exec(true, command).await;
+                    let _ = reply.send(r.map_err(Into::into));
+                }
+                Some(SessionCommand::ExecDirect { reply, .. })
+                | Some(SessionCommand::ExecShell { reply, .. }) => {
+                    let _ = reply.send(Err(super::unsupported("direct/shell argv exec")));
+                }
+                Some(SessionCommand::Shell { reply }) => {
+                    let r = write_half.request_shell(true).await;
+                    let _ = reply.send(r.map_err(Into::into));
+                }
+                Some(SessionCommand::Subsystem { name, reply }) => {
+                    let r = write_half.request_subsystem(true, name).await;
+                    let _ = reply.send(r.map_err(Into::into));
+                }
+                Some(SessionCommand::Resize { cols, rows }) => {
+                    let _ = write_half.window_change(cols, rows, 0, 0).await;
+                }
+                Some(SessionCommand::Signal { signal }) => {
+                    let _ = write_half.signal(parse_sig(&signal)).await;
+                }
+                Some(SessionCommand::Eof) => {
+                    let _ = write_half.eof().await;
+                    stdin_open = false;
+                }
+                Some(SessionCommand::Data { bytes }) if stdin_open => {
+                    if write_half.data(Cursor::new(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(SessionCommand::Data { .. }) => {}
+                None => {
+                    // Writer closed (e.g. non-interactive exec dropped writer
+                    // after Eof); stay parked until reader finishes or aborts
+                    // so we can send CHANNEL_CLOSE if the consumer disconnects.
+                    cmd_closed = true;
+                }
+            },
         }
     }
 }
 
 /// Read half: surface channel messages as session events until the channel
-/// closes.
+/// closes or the consumer drops `SessionStream`.
 async fn read_driver(
     mut read_half: russh::ChannelReadHalf,
-    events_tx: mpsc::UnboundedSender<SessionEvent>,
+    events_tx: mpsc::Sender<SessionEvent>,
     exit_codes: ChannelExitMap,
     channel_id: ChannelId,
+    aborted: CancellationToken,
+    reader_done: CancellationToken,
 ) {
     let mut exit_sent = false;
-    while let Some(msg) = read_half.wait().await {
+    let mut consumer_closed = false;
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = events_tx.closed() => {
+                consumer_closed = true;
+                aborted.cancel();
+                break;
+            }
+            msg = read_half.wait() => msg,
+        };
+        let Some(msg) = msg else {
+            break;
+        };
         match msg {
             ChannelMsg::Data { data } => {
-                if events_tx.send(SessionEvent::Stdout(data.to_vec())).is_err() {
+                if events_tx
+                    .send(SessionEvent::Stdout(data.to_vec()))
+                    .await
+                    .is_err()
+                {
+                    consumer_closed = true;
+                    aborted.cancel();
                     break;
                 }
             }
             ChannelMsg::ExtendedData { data, .. } => {
-                if events_tx.send(SessionEvent::Stderr(data.to_vec())).is_err() {
+                if events_tx
+                    .send(SessionEvent::Stderr(data.to_vec()))
+                    .await
+                    .is_err()
+                {
+                    consumer_closed = true;
+                    aborted.cancel();
                     break;
                 }
             }
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_sent = true;
-                let _ = events_tx.send(SessionEvent::ExitStatus(exit_status as i32));
+                let _ = events_tx
+                    .send(SessionEvent::ExitStatus(exit_status as i32))
+                    .await;
             }
             ChannelMsg::ExitSignal { signal_name, .. } => {
                 exit_sent = true;
-                let _ = events_tx.send(SessionEvent::ExitSignal(format!("{signal_name:?}")));
+                let _ = events_tx
+                    .send(SessionEvent::ExitSignal(format!("{signal_name:?}")))
+                    .await;
             }
             ChannelMsg::Eof => {
                 // Per RFC 4254, SSH_MSG_CHANNEL_EOF often precedes exit-status
                 // and SSH_MSG_CHANNEL_CLOSE. Keep reading until Close.
-                let _ = events_tx.send(SessionEvent::Eof);
+                let _ = events_tx.send(SessionEvent::Eof).await;
             }
             ChannelMsg::Close => {
                 break;
@@ -353,17 +260,15 @@ async fn read_driver(
             _ => {}
         }
     }
-    let captured = exit_codes
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&channel_id));
-    if !exit_sent {
+    let captured = exit_codes.lock().remove(&channel_id);
+    if !consumer_closed && !exit_sent {
         if let Some(code) = captured {
-            let _ = events_tx.send(SessionEvent::ExitStatus(code as i32));
+            let _ = events_tx.send(SessionEvent::ExitStatus(code as i32)).await;
         } else {
-            let _ = events_tx.send(SessionEvent::Eof);
+            let _ = events_tx.send(SessionEvent::Eof).await;
         }
     }
+    reader_done.cancel();
 }
 
 fn parse_sig(name: &str) -> russh::Sig {

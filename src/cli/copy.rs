@@ -3,17 +3,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::config::expand_tilde;
+use crate::config::expand_config_path;
 use crate::copy_frames::{
     copy_entry_name, join_relative_path, local_basename, non_empty_name, path_is_existing_dir,
     relative_path_to_string, validate_relative_path, validate_upload_source,
 };
+use crate::filepath::NormalizedPath;
+use crate::output::{CliEvent, CliOutputSink, OutputSink};
 use crate::protocol::rpc;
 use crate::types::{CopyDirection, CopyFrame, CopySpec};
 
+use super::args::OutputFormat;
 use super::client::connect_local_copy_client;
 use super::progress::CopyProgressReporter;
 use super::prompt::{confirm_host_key, prompt_for_auth_input};
@@ -31,28 +35,18 @@ struct DownloadSidecar {
     mtime: i64,
 }
 
-/// Sidecar for a resumable upload: JSON kept next to the local source,
-/// fingerprinting the local file (the remote partial is probed by the
-/// daemon and answered via `resume_ack`).
-#[derive(serde::Deserialize, serde::Serialize)]
-struct UploadSidecar {
-    target: String,
-    remote_path: String,
-    size: u64,
-    mtime: i64,
-}
-
 /// Paths for a resumable download's partial data and sidecar.
-fn download_part_paths(dest: &str) -> (PathBuf, PathBuf) {
-    let part = PathBuf::from(format!("{dest}.part"));
-    let meta = PathBuf::from(format!("{}.meta", part.display()));
+fn download_part_paths(dest: &Path) -> (PathBuf, PathBuf) {
+    let dest_str = dest.display();
+    let part = PathBuf::from(format!("{dest_str}.part"));
+    let meta = PathBuf::from(format!("{dest_str}.part.meta"));
     (part, meta)
 }
 
 /// Load a download sidecar when it matches this transfer and the local
 /// `.part` really holds the recorded prefix.
 async fn read_download_sidecar(
-    dest: &str,
+    dest: &Path,
     target: &str,
     remote_path: &str,
 ) -> Option<(DownloadSidecar, PathBuf, PathBuf)> {
@@ -69,33 +63,14 @@ async fn read_download_sidecar(
     Some((sidecar, part, meta))
 }
 
-/// Load an upload sidecar when the local source is unchanged.
-async fn read_upload_sidecar(
-    local_path: &str,
-    target: &str,
-    remote_path: &str,
-) -> Option<(UploadSidecar, PathBuf)> {
-    let meta = PathBuf::from(format!("{local_path}.xho_resume"));
-    let text = tokio::fs::read_to_string(&meta).await.ok()?;
-    let sidecar: UploadSidecar = serde_json::from_str(&text).ok()?;
-    if sidecar.target != target || sidecar.remote_path != remote_path {
-        return None;
-    }
-    let stat = tokio::fs::metadata(local_path).await.ok()?;
-    if stat.len() != sidecar.size || crate::fs_meta::entry_mtime(&stat) != sidecar.mtime {
-        return None;
-    }
-    Some((sidecar, meta))
-}
-
 /// sha256 (hex) of the first `upto` bytes of `path`; None when the file is
 /// shorter (a truncated prefix never matches a full-length hash).
 async fn prefix_sha256(path: &str, upto: u64) -> Option<String> {
-    use tokio::io::AsyncReadExt;
+    use sha2::{Digest, Sha256};
+
     let mut file = tokio::fs::File::open(path).await.ok()?;
     let mut remaining = upto;
     let mut buf = vec![0u8; 64 * 1024];
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
@@ -115,6 +90,7 @@ async fn prefix_sha256(path: &str, upto: u64) -> Option<String> {
 /// State the download writer needs to honor a resume hint.
 #[derive(Clone)]
 struct DownloadResumeCtx {
+    final_dest: PathBuf,
     part: PathBuf,
     meta: PathBuf,
     expected_offset: u64,
@@ -122,15 +98,54 @@ struct DownloadResumeCtx {
     remote_path: String,
 }
 
-pub(crate) async fn run_copy(
-    recursive: bool,
-    resume: bool,
-    quiet: bool,
-    yes: bool,
-    source: String,
-    dest: String,
-    timeout_ms: u64,
-) -> Result<i32> {
+/// RAII guard that aborts the background upload feeder task on drop.
+struct UploadTaskGuard {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl UploadTaskGuard {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for UploadTaskGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+pub(crate) struct CopyRequestOptions {
+    pub recursive: bool,
+    pub resume: bool,
+    pub quiet: bool,
+    pub yes: bool,
+    pub source: String,
+    pub dest: String,
+    pub timeout_ms: u64,
+    pub output_format: OutputFormat,
+}
+
+pub(crate) async fn run_copy(opts: CopyRequestOptions) -> Result<i32> {
+    let CopyRequestOptions {
+        recursive,
+        resume,
+        quiet,
+        yes,
+        source,
+        dest,
+        timeout_ms,
+        output_format,
+    } = opts;
+    let sink = CliOutputSink::for_format(output_format);
     let CopyCliPlan {
         target,
         spec,
@@ -139,24 +154,35 @@ pub(crate) async fn run_copy(
     if spec.direction == CopyDirection::Upload {
         validate_upload_source(Path::new(&local_path), recursive).await?;
     }
+    if resume && recursive && !quiet {
+        sink.emit(&CliEvent::info(
+            "warning: --resume is only supported for single-file transfers; ignoring --resume",
+        ));
+    }
+
     let mut client = connect_local_copy_client().await?;
     let (tx, rx) = mpsc::channel(8);
 
-    // Resume preparation (single-file transfers only in v1): collect hints
-    // from previous `--resume` sidecars; the daemon validates them against
-    // remote state before use.
+    // Resume preparation (single-file transfers only): collect hints from
+    // previous `--resume` download sidecars or local upload source metadata.
     let mut resume_entries: Vec<crate::types::ResumeEntry> = Vec::new();
     let mut dl_resume: Option<DownloadResumeCtx> = None;
-    let mut upload_sidecar: Option<(UploadSidecar, PathBuf)> = None;
+    let mut upload_wants_resume = false;
     if resume && !recursive {
         match spec.direction {
             CopyDirection::Download => {
-                // `.part` bookkeeping engages whenever the flag is set, so the
-                // FIRST interrupted run already leaves a resumable partial;
-                // an existing valid sidecar additionally seeds the offset.
-                let (part, meta) = download_part_paths(&local_path);
+                // If local dest is an existing directory, resolve the file path
+                // inside it so `.part` and `rename` target the file rather than
+                // the directory itself (which would fail with EISDIR).
+                let dest_path = PathBuf::from(&local_path);
+                let final_dest = if path_is_existing_dir(&dest_path).await? {
+                    dest_path.join(non_empty_name(&spec.source_name, "download"))
+                } else {
+                    dest_path
+                };
+                let (part, meta) = download_part_paths(&final_dest);
                 let expected_offset =
-                    read_download_sidecar(&local_path, &target, &spec.remote_path)
+                    read_download_sidecar(&final_dest, &target, &spec.remote_path)
                         .await
                         .map(|(sidecar, _, _)| {
                             resume_entries.push(crate::types::ResumeEntry {
@@ -170,6 +196,7 @@ pub(crate) async fn run_copy(
                         })
                         .unwrap_or(0);
                 dl_resume = Some(DownloadResumeCtx {
+                    final_dest,
                     part,
                     meta,
                     expected_offset,
@@ -179,29 +206,19 @@ pub(crate) async fn run_copy(
             }
             CopyDirection::Upload => {
                 // Ask the daemon for the remote partial's state; the resume
-                // decision (append vs fresh) is made HERE after the ack,
-                // by verifying the partial's full hash against the local
-                // source prefix.
-                if let Ok(stat) = tokio::fs::metadata(&local_path).await {
-                    let sidecar = UploadSidecar {
-                        target: target.clone(),
-                        remote_path: spec.remote_path.clone(),
-                        size: stat.len(),
-                        mtime: crate::fs_meta::entry_mtime(&stat),
-                    };
-                    resume_entries.push(crate::types::ResumeEntry {
-                        relative_path: spec.source_name.clone(),
-                        offset: 0,
-                        size: sidecar.size,
-                        mtime: sidecar.mtime,
-                        partial_sha256: String::new(),
-                    });
-                    let meta = PathBuf::from(format!("{local_path}.xho_resume"));
-                    if let Ok(text) = serde_json::to_string(&sidecar) {
-                        let _ = tokio::fs::write(&meta, text).await;
-                    }
-                    upload_sidecar = Some((sidecar, meta));
-                }
+                // decision (append vs fresh) is made after `ResumeAck` by
+                // verifying the partial's full sha256 against the local prefix.
+                let stat = tokio::fs::metadata(&local_path)
+                    .await
+                    .with_context(|| format!("failed to inspect {local_path}"))?;
+                resume_entries.push(crate::types::ResumeEntry {
+                    relative_path: spec.source_name.clone(),
+                    offset: 0,
+                    size: stat.len(),
+                    mtime: crate::fs_meta::entry_mtime(&stat),
+                    partial_sha256: String::new(),
+                });
+                upload_wants_resume = true;
             }
         }
     }
@@ -216,22 +233,16 @@ pub(crate) async fn run_copy(
     .map_err(|_| anyhow!("failed to send copy start request"))?;
 
     let response = client.copy(ReceiverStream::new(rx)).await?;
-    let show_progress = !quiet && io::stderr().is_terminal();
+    let show_progress = !quiet && !sink.is_json() && io::stderr().is_terminal();
 
-    // The upload feeder spawns immediately without resume hints, or lazily
-    // when the daemon's resume_ack carries the effective offset (an old
-    // daemon never acks — the first Frame event triggers a fresh spawn).
+    // Defer spawning the upload frame feeder until the daemon confirms
+    // `Started` (for normal uploads) or `ResumeAck` (for `--resume` uploads)
+    // so review confirmations and host-key prompts never deadlock behind
+    // buffered upload chunks on the shared gRPC request stream.
     let mut upload_spawned = false;
-    if spec.direction == CopyDirection::Upload && upload_sidecar.is_none() {
-        spawn_copy_upload_frames(
-            tx.clone(),
-            PathBuf::from(&local_path),
-            recursive,
-            CopyProgressReporter::new(show_progress),
-            0,
-        );
-        upload_spawned = true;
-    }
+    let mut upload_guard: Option<UploadTaskGuard> = None;
+    let mut upload_err_rx: Option<oneshot::Receiver<anyhow::Error>> = None;
+
     let mut stream = response.into_inner();
     let mut download_writer = if spec.direction == CopyDirection::Download {
         Some(CopyDownloadWriter::new(
@@ -246,13 +257,59 @@ pub(crate) async fn run_copy(
     };
     let mut completed = false;
     let mut confirmation_denied = false;
+
     let outcome = async {
-        while let Some(message) = stream.message().await? {
+        loop {
+            let next_msg = if let Some(err_rx) = upload_err_rx.as_mut() {
+                tokio::select! {
+                    err_res = err_rx => {
+                        upload_err_rx = None;
+                        if let Ok(feeder_err) = err_res {
+                            return Err(feeder_err);
+                        }
+                        continue;
+                    }
+                    msg = stream.message() => msg?,
+                }
+            } else {
+                stream.message().await?
+            };
+
+            let Some(message) = next_msg else {
+                break;
+            };
+
             match message
                 .event
                 .ok_or_else(|| anyhow!("copy stream returned empty event"))?
             {
+                rpc::copy_response::Event::Started(_) => {
+                    if spec.direction == CopyDirection::Upload
+                        && !upload_wants_resume
+                        && !upload_spawned
+                    {
+                        let (guard, err_rx) = spawn_copy_upload_frames(
+                            tx.clone(),
+                            PathBuf::from(&local_path),
+                            recursive,
+                            CopyProgressReporter::new(show_progress),
+                            0,
+                        );
+                        upload_guard = Some(guard);
+                        upload_err_rx = Some(err_rx);
+                        upload_spawned = true;
+                    }
+                }
                 rpc::copy_response::Event::AuthPrompt(prompt) => {
+                    if sink.is_json() {
+                        sink.emit(&CliEvent::AuthPrompt {
+                            prompt_id: prompt.prompt_id.clone(),
+                            target_label: prompt.target_label.clone(),
+                            kind: prompt.kind.clone(),
+                            secret: prompt.secret,
+                            message: prompt.message.clone(),
+                        });
+                    }
                     let value = if prompt.kind == "host_key" {
                         if yes {
                             // -y approves unknown host keys (changed keys are
@@ -260,7 +317,7 @@ pub(crate) async fn run_copy(
                             "y".to_string()
                         } else {
                             // Confirm on the controlling terminal: stdin may
-                            // be a pipe carrying the upload payload.
+                            // be redirected.
                             match confirm_host_key(&prompt.message, false) {
                                 Ok(true) => "y".to_string(),
                                 Ok(false) | Err(_) => "n".to_string(),
@@ -286,27 +343,31 @@ pub(crate) async fn run_copy(
                 }
                 rpc::copy_response::Event::Complete(done) => {
                     completed = true;
-                    if !quiet && !done.message.is_empty() {
+                    if sink.is_json() {
+                        sink.emit(&CliEvent::copy_complete(done.message));
+                    } else if !quiet && !done.message.is_empty() {
                         println!("{}", done.message);
                     }
                     break;
                 }
                 rpc::copy_response::Event::Info(info) => {
                     if !quiet && !info.message.is_empty() {
-                        eprintln!("{}", info.message);
+                        sink.emit(&CliEvent::info(info.message));
                     }
                 }
                 rpc::copy_response::Event::Frame(frame) => {
-                    // Frames on an upload before any ack: old daemon treating
-                    // the request as a fresh transfer.
+                    // Compatibility fallback for older daemons that do not emit
+                    // `Started` or `ResumeAck` before frames.
                     if spec.direction == CopyDirection::Upload && !upload_spawned {
-                        spawn_copy_upload_frames(
+                        let (guard, err_rx) = spawn_copy_upload_frames(
                             tx.clone(),
                             PathBuf::from(&local_path),
                             recursive,
                             CopyProgressReporter::new(show_progress),
                             0,
                         );
+                        upload_guard = Some(guard);
+                        upload_err_rx = Some(err_rx);
                         upload_spawned = true;
                     }
                     let frame = crate::protocol::copy_frame_from_rpc(frame)?;
@@ -315,10 +376,8 @@ pub(crate) async fn run_copy(
                     }
                 }
                 rpc::copy_response::Event::ResumeAck(ack) => {
-                    // Resume only when the remote partial's FULL hash equals
-                    // the local source prefix of the same length — the only
-                    // sound proof that appending reproduces the source (a
-                    // head fingerprint would pass a same-header rewrite).
+                    // Resume only when the remote partial's full sha256 equals
+                    // the local source prefix of the same length.
                     if spec.direction == CopyDirection::Upload && !upload_spawned {
                         let candidate = ack
                             .entries
@@ -330,32 +389,51 @@ pub(crate) async fn run_copy(
                             Some(e) => {
                                 let local_hash = prefix_sha256(&local_path, e.offset).await;
                                 if local_hash.as_deref() == Some(e.partial_sha256.as_str()) {
-                                    eprintln!("resuming upload at byte {}", e.offset);
+                                    if !quiet {
+                                        sink.emit(&CliEvent::info(format!(
+                                            "resuming upload at byte {}",
+                                            e.offset
+                                        )));
+                                    }
                                     e.offset
                                 } else {
-                                    eprintln!(
-                                        "remote partial does not match this source; transferring fresh"
-                                    );
+                                    if !quiet {
+                                        sink.emit(&CliEvent::info(
+                                            "remote partial does not match this source; transferring fresh",
+                                        ));
+                                    }
                                     0
                                 }
                             }
                             None => 0,
                         };
-                        spawn_copy_upload_frames(
+                        let (guard, err_rx) = spawn_copy_upload_frames(
                             tx.clone(),
                             PathBuf::from(&local_path),
                             recursive,
                             CopyProgressReporter::new(show_progress),
                             skip,
                         );
+                        upload_guard = Some(guard);
+                        upload_err_rx = Some(err_rx);
                         upload_spawned = true;
                     }
                 }
-                rpc::copy_response::Event::ReviewResult(_result) => {
-                    // Review outcome surfaced for structured-output consumers; the
-                    // human copy path relies on ConfirmRequired below for interaction.
+                rpc::copy_response::Event::ReviewResult(result) => {
+                    if sink.is_json() {
+                        sink.emit(&CliEvent::ReviewResult {
+                            action: result.action,
+                            reason: result.reason,
+                        });
+                    }
                 }
                 rpc::copy_response::Event::ConfirmRequired(confirm) => {
+                    if sink.is_json() {
+                        sink.emit(&CliEvent::ConfirmRequired {
+                            execution_id: confirm.execution_id.clone(),
+                            reason: confirm.reason.clone(),
+                        });
+                    }
                     let allow = super::prompt::prompt_for_confirmation(&confirm.reason, yes)?;
                     tx.send(crate::protocol::copy_confirm_request(
                         crate::protocol::parse_execution_id(&confirm.execution_id)?,
@@ -370,18 +448,25 @@ pub(crate) async fn run_copy(
                 }
             }
         }
+
+        // Surface any upload feeder error that raced with stream EOF.
+        if let Some(mut err_rx) = upload_err_rx.take()
+            && let Ok(feeder_err) = err_rx.try_recv()
+        {
+            return Err(feeder_err);
+        }
         Ok::<(), anyhow::Error>(())
     }
     .await;
+
+    // Abort any still-running upload feeder task before returning.
+    drop(upload_guard);
+
     match (&outcome, download_writer.as_mut()) {
         (Err(_), Some(writer)) => {
-            // Resume mode: keep the `.part` and record how much of it is
-            // valid so the next `--resume` run appends from here. Without
-            // resume the truncated in-progress file is removed.
             writer.handle_failure().await;
         }
         (Ok(()), Some(writer)) if completed && !confirmation_denied => {
-            // Publish the completed `.part` over the destination.
             writer.publish().await?;
         }
         (Ok(()), Some(writer)) => {
@@ -389,18 +474,16 @@ pub(crate) async fn run_copy(
         }
         _ => {}
     }
-    if outcome.is_ok() {
-        if let Some((_, meta)) = &upload_sidecar {
-            let _ = tokio::fs::remove_file(meta).await;
-        }
-    }
+
     outcome?;
     if confirmation_denied {
+        sink.finish();
         return Ok(126);
     }
     if !completed {
         bail!("copy stream ended before completion");
     }
+    sink.finish();
     Ok(0)
 }
 
@@ -410,13 +493,15 @@ fn spawn_copy_upload_frames(
     recursive: bool,
     progress: CopyProgressReporter,
     skip: u64,
-) {
-    tokio::spawn(async move {
+) -> (UploadTaskGuard, oneshot::Receiver<anyhow::Error>) {
+    let (err_tx, err_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
         if let Err(error) = send_path_copy_frames(&tx, &local_path, recursive, progress, skip).await
         {
-            tracing::warn!(error = %error, path = %local_path.display(), "failed to stream copy upload frames");
+            let _ = err_tx.send(error);
         }
     });
+    (UploadTaskGuard::new(handle), err_rx)
 }
 
 async fn send_path_copy_frames(
@@ -470,8 +555,8 @@ async fn send_path_copy_frames(
 }
 
 /// Upload a single file starting at byte `skip` (resume): the BeginFile
-/// still declares the FULL size (the daemon expects only the remaining
-/// suffix and appends remotely); the local read seeks past the prefix.
+/// still declares the full size (the daemon expects only the remaining suffix
+/// and appends remotely); the local read seeks past the prefix.
 async fn send_path_entry_frame_from(
     tx: &mpsc::Sender<rpc::CopyRequest>,
     path: &Path,
@@ -489,11 +574,7 @@ async fn send_path_entry_frame_from(
         "resume offset {skip} beyond local file size {size}"
     );
 
-    progress.begin_file(
-        crate::copy_frames::relative_path_to_string(relative_path)?,
-        size,
-        skip,
-    );
+    progress.begin_file(relative_path_to_string(relative_path)?, size, skip);
     tx.send(crate::protocol::copy_frame_request(CopyFrame::BeginFile {
         relative_path: relative_path_to_string(relative_path)?,
         mode: crate::fs_meta::entry_mode(&metadata),
@@ -590,8 +671,9 @@ async fn send_path_entry_frame_with_metadata(
             .with_context(|| format!("failed to read symlink {}", path.display()))?;
         // Normalize the symlink target to forward-slash so a Windows client's
         // backslash target doesn't get re-applied verbatim on a Unix remote.
-        let target_norm =
-            crate::filepath::NormalizedPath::from_local(&target).to_string_normalized();
+        let target_norm = NormalizedPath::try_from_local(&target)
+            .with_context(|| format!("symlink target {} is not valid UTF-8", target.display()))?
+            .to_string_normalized();
         tx.send(crate::protocol::copy_frame_request(CopyFrame::Symlink {
             relative_path,
             target: target_norm,
@@ -667,13 +749,14 @@ struct CopyDownloadWriter {
     /// mode) or to record resume state.
     incomplete_path: Option<PathBuf>,
     /// Resume context (single-file `--resume`): data goes to `.part`, a
-    /// failure keeps it with a sidecar, success renames over the dest.
+    /// failure keeps it with a sidecar, success renames over `final_dest`.
     resume: Option<DownloadResumeCtx>,
     /// Total valid bytes of the current file (resume baseline + received).
     applied: u64,
-    /// BeginFile fingerprint of the current file for the failure sidecar.
+    /// BeginFile fingerprint + permissions of the current file.
     current_size: u64,
     current_mtime: i64,
+    current_mode: u32,
     current_relative_path: String,
     progress: CopyProgressReporter,
 }
@@ -697,9 +780,20 @@ impl CopyDownloadWriter {
             applied: 0,
             current_size: 0,
             current_mtime: 0,
+            current_mode: 0,
             current_relative_path: String::new(),
             progress,
         }
+    }
+
+    /// Close and flush any open file handle (critical on Windows before rename
+    /// or unlink to avoid `ERROR_SHARING_VIOLATION`).
+    async fn close_current_file(&mut self) -> Result<()> {
+        if let Some(mut file) = self.current_file.take() {
+            file.flush().await?;
+            drop(file);
+        }
+        Ok(())
     }
 
     /// Handle a failed transfer: in resume mode keep the `.part` and record
@@ -707,22 +801,20 @@ impl CopyDownloadWriter {
     /// otherwise remove the truncated file so no corrupt look-alike remains.
     async fn handle_failure(&mut self) {
         if self.resume.is_some() {
-            if let Some(mut file) = self.current_file.take() {
-                let _ = file.flush().await;
-            }
-            if self.applied > 0 {
-                if let Some(ctx) = self.resume.clone() {
-                    let sidecar = DownloadSidecar {
-                        target: ctx.target,
-                        remote_path: ctx.remote_path,
-                        relative_path: self.current_relative_path.clone(),
-                        offset: self.applied,
-                        size: self.current_size,
-                        mtime: self.current_mtime,
-                    };
-                    if let Ok(text) = serde_json::to_string(&sidecar) {
-                        let _ = tokio::fs::write(&ctx.meta, text).await;
-                    }
+            let _ = self.close_current_file().await;
+            if self.applied > 0
+                && let Some(ctx) = self.resume.clone()
+            {
+                let sidecar = DownloadSidecar {
+                    target: ctx.target,
+                    remote_path: ctx.remote_path,
+                    relative_path: self.current_relative_path.clone(),
+                    offset: self.applied,
+                    size: self.current_size,
+                    mtime: self.current_mtime,
+                };
+                if let Ok(text) = serde_json::to_string(&sidecar) {
+                    let _ = tokio::fs::write(&ctx.meta, text).await;
                 }
             }
             self.incomplete_path = None;
@@ -731,19 +823,30 @@ impl CopyDownloadWriter {
         }
     }
 
-    /// Publish a completed transfer: in resume mode rename the `.part` over
-    /// the destination and drop the sidecar.
+    /// Publish a completed transfer: close open handle, rename `.part` over
+    /// `final_dest`, apply preserved permissions, and remove the sidecar.
     async fn publish(&mut self) -> Result<()> {
+        self.close_current_file().await?;
         if let Some(ctx) = self.resume.take() {
-            tokio::fs::rename(&ctx.part, &self.dest)
+            tokio::fs::rename(&ctx.part, &ctx.final_dest)
                 .await
                 .with_context(|| {
                     format!(
                         "failed to publish {} to {}",
                         ctx.part.display(),
-                        self.dest.display()
+                        ctx.final_dest.display()
                     )
                 })?;
+            let mode = self.current_mode & 0o0777;
+            if mode != 0
+                && let Err(error) = crate::fs_meta::apply_mode(&ctx.final_dest, mode)
+            {
+                tracing::debug!(
+                    error = %error,
+                    "failed to set permissions on {}",
+                    ctx.final_dest.display()
+                );
+            }
             let _ = tokio::fs::remove_file(&ctx.meta).await;
         }
         Ok(())
@@ -752,7 +855,7 @@ impl CopyDownloadWriter {
     /// Remove the in-progress (truncated) file, if any. Files that already
     /// received EndFile are complete and are kept.
     async fn cleanup_incomplete(&mut self) {
-        self.current_file = None;
+        let _ = self.close_current_file().await;
         if let Some(path) = self.incomplete_path.take() {
             let _ = tokio::fs::remove_file(&path).await;
         }
@@ -767,10 +870,19 @@ impl CopyDownloadWriter {
                 mtime,
                 start_offset,
             } => {
-                let (path, file, baseline) = if let Some(ctx) = self.resume.as_ref() {
-                    // Resume mode: data lands in `.part`. A non-zero start
-                    // offset must equal the recorded prefix length — the
-                    // daemon validated our hint against the same source.
+                // Ensure any previous file handle is closed before opening next.
+                self.close_current_file().await?;
+
+                let (path, file, baseline) = if let Some(ctx) = self.resume.clone() {
+                    // Resume mode: verify destination safety and parent dirs
+                    // before writing to `.part`.
+                    self.ensure_safe_download_path(&ctx.final_dest).await?;
+                    self.ensure_safe_download_path(&ctx.part).await?;
+                    if let Some(parent) = ctx.part.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
                     let path = ctx.part.clone();
                     let file = if start_offset > 0 {
                         anyhow::ensure!(
@@ -793,22 +905,27 @@ impl CopyDownloadWriter {
                 } else {
                     let path = self.destination_for_file(&relative_path).await?;
                     self.ensure_safe_download_path(&path).await?;
-                    if let Some(parent) = path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        tokio::fs::create_dir_all(parent).await?;
                     }
                     let file = tokio::fs::File::create(&path)
                         .await
                         .with_context(|| format!("failed to create {}", path.display()))?;
                     (path, file, 0)
                 };
-                let mode = mode & 0o0777;
-                if mode != 0 && self.resume.is_none() {
-                    if let Err(error) = crate::fs_meta::apply_mode(&path, mode) {
-                        // Non-fatal: copy fidelity on Windows targets is best-effort.
-                        tracing::debug!(error = %error, "failed to set permissions on {}", path.display());
-                    }
+                let mode_bits = mode & 0o0777;
+                if mode_bits != 0
+                    && self.resume.is_none()
+                    && let Err(error) = crate::fs_meta::apply_mode(&path, mode_bits)
+                {
+                    // Non-fatal: copy fidelity on Windows targets is best-effort.
+                    tracing::debug!(
+                        error = %error,
+                        "failed to set permissions on {}",
+                        path.display()
+                    );
                 }
                 self.progress.begin_file(
                     download_progress_name(&path, &relative_path),
@@ -818,6 +935,7 @@ impl CopyDownloadWriter {
                 self.applied = baseline;
                 self.current_size = size;
                 self.current_mtime = mtime;
+                self.current_mode = mode;
                 self.current_relative_path = relative_path;
                 self.current_file = Some(file);
                 self.incomplete_path = Some(path);
@@ -832,9 +950,7 @@ impl CopyDownloadWriter {
                 self.progress.add_bytes(data.len());
             }
             CopyFrame::EndFile => {
-                if let Some(mut file) = self.current_file.take() {
-                    file.flush().await?;
-                }
+                self.close_current_file().await?;
                 self.incomplete_path = None;
                 self.progress.finish_file();
             }
@@ -853,10 +969,14 @@ impl CopyDownloadWriter {
                     .await
                     .with_context(|| format!("failed to create directory {}", path.display()))?;
                 let mode = mode & 0o0777;
-                if mode != 0 {
-                    if let Err(error) = crate::fs_meta::apply_mode(&path, mode) {
-                        tracing::debug!(error = %error, "failed to set permissions on {}", path.display());
-                    }
+                if mode != 0
+                    && let Err(error) = crate::fs_meta::apply_mode(&path, mode)
+                {
+                    tracing::debug!(
+                        error = %error,
+                        "failed to set permissions on {}",
+                        path.display()
+                    );
                 }
             }
             CopyFrame::Symlink {
@@ -870,19 +990,17 @@ impl CopyDownloadWriter {
                     self.destination_for_single_entry(&relative_path).await?
                 };
                 self.ensure_safe_download_path(&path).await?;
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    tokio::fs::create_dir_all(parent).await?;
                 }
-                let _ = tokio::fs::remove_file(&path).await;
+                let _ = crate::fs_meta::remove_existing_link_or_file(&path);
                 crate::fs_meta::create_symlink(Path::new(&target), &path)
                     .with_context(|| format!("failed to create symlink {}", path.display()))?;
             }
             CopyFrame::EndOfStream => {
-                if let Some(mut file) = self.current_file.take() {
-                    file.flush().await?;
-                }
+                self.close_current_file().await?;
                 self.progress.finish_file();
             }
         }
@@ -908,14 +1026,18 @@ impl CopyDownloadWriter {
     }
 
     async fn ensure_safe_download_path(&self, path: &Path) -> Result<()> {
+        #[cfg(windows)]
+        if let Some(s) = path.to_str() {
+            crate::filepath::validate_windows_materializable_path(s)?;
+        }
         let root = if self.recursive {
             self.root
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| self.dest.clone())
         } else {
-            self.dest
-                .parent()
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."))
         };
@@ -948,6 +1070,40 @@ fn download_progress_name(path: &Path, relative_path: &str) -> String {
         .to_string()
 }
 
+/// Canonicalize `path` if it exists, or canonicalize its deepest existing
+/// ancestor and re-attach the non-existing tail.
+///
+/// This allows user-chosen destination parent directories that live under
+/// OS-level symlinks (such as `/tmp -> /private/tmp` and `/var -> /private/var`
+/// on macOS) while still strictly rejecting any symlink traversal *inside* the
+/// download destination root.
+async fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = if existing.as_os_str().is_empty() {
+        PathBuf::new()
+    } else if existing.exists() {
+        tokio::fs::canonicalize(&existing)
+            .await
+            .with_context(|| format!("failed to canonicalize {}", existing.display()))?
+    } else {
+        existing
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 async fn ensure_no_symlink_escape(root: &Path, path: &Path) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     let root_abs = if root.is_absolute() {
@@ -966,25 +1122,29 @@ async fn ensure_no_symlink_escape(root: &Path, path: &Path) -> Result<()> {
         path.display()
     );
 
-    let mut current = root_abs.clone();
-    if let Ok(meta) = tokio::fs::symlink_metadata(&current).await {
-        anyhow::ensure!(
-            !meta.file_type().is_symlink(),
-            "download destination root must not be a symlink: {}",
-            current.display()
-        );
-    }
-    if let Ok(relative) = path_abs.strip_prefix(&root_abs) {
-        for component in relative.components() {
-            current.push(component.as_os_str());
-            match tokio::fs::symlink_metadata(&current).await {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    bail!("download path traverses symlink: {}", current.display());
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => return Err(error.into()),
+    let relative = path_abs
+        .strip_prefix(&root_abs)
+        .context("failed to compute relative download path")?;
+
+    // Canonicalize the user-chosen root (so macOS `/tmp -> /private/tmp` is
+    // permitted), then reject any `..` or symlink traversal inside `relative`.
+    let canonical_root = canonicalize_existing_prefix(&root_abs).await?;
+    let mut current = canonical_root;
+    for component in relative.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                bail!("download path must not contain `..`: {}", path.display());
             }
+            std::path::Component::CurDir => continue,
+            other => current.push(other.as_os_str()),
+        }
+        match tokio::fs::symlink_metadata(&current).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("download path traverses symlink: {}", current.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -1011,10 +1171,10 @@ fn parse_copy_operands(recursive: bool, source: &str, dest: &str) -> Result<Copy
                 download_tx: None,
                 resume: Vec::new(),
             },
-            local_path: expand_tilde(dest)?,
+            local_path: expand_config_path(dest)?,
         }),
         (None, Some((target, remote_path))) => {
-            let local_path = expand_tilde(source)?;
+            let local_path = expand_config_path(source)?;
             Ok(CopyCliPlan {
                 target,
                 spec: CopySpec {
@@ -1035,10 +1195,8 @@ fn parse_copy_operands(recursive: bool, source: &str, dest: &str) -> Result<Copy
 }
 
 fn remote_source_name(remote_path: &str) -> String {
-    let trimmed = remote_path.trim_end_matches('/');
-    Path::new(trimmed)
-        .file_name()
-        .and_then(|name| name.to_str())
+    NormalizedPath::from_str(remote_path)
+        .basename()
         .filter(|name| !name.is_empty())
         .unwrap_or("download")
         .to_string()
@@ -1046,9 +1204,8 @@ fn remote_source_name(remote_path: &str) -> String {
 
 fn parse_remote_spec(value: &str) -> Option<(String, String)> {
     // Delegate to the unified filepath library. It handles `host:/p`,
-    // `gw:host:/p` (multi-hop), local `C:\…` rejection, and `host:C:\…`
-    // (remote Windows target). The wire path is emitted in normalized
-    // forward-slash form so a Windows client never pollutes a Unix remote.
+    // `gw:host:/p` (multi-hop), `user@host:C:\...`, local `C:\…` rejection,
+    // and remote Windows targets.
     let spec = crate::filepath::spec::parse_remote(value)?;
     Some((spec.target, spec.path.to_string_normalized()))
 }
@@ -1061,7 +1218,6 @@ mod tests {
     async fn download_sidecar_rejects_stale_or_mismatched_state() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file.bin");
-        let dest = dest.to_str().unwrap().to_string();
         let (part, meta) = download_part_paths(&dest);
 
         // No sidecar at all.
@@ -1106,35 +1262,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_sidecar_rejects_changed_local_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("up.bin");
-        let local_str = local.to_str().unwrap().to_string();
-        tokio::fs::write(&local, b"0123456789").await.unwrap();
-        let stat = tokio::fs::metadata(&local).await.unwrap();
+    async fn ensure_no_symlink_escape_allows_symlinked_parent_root_but_blocks_interior_symlink() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real_dir = dir.path().join("real");
+            std::fs::create_dir(&real_dir).unwrap();
+            let symlink_root = dir.path().join("tmp-link");
+            std::os::unix::fs::symlink(&real_dir, &symlink_root).unwrap();
 
-        let sidecar = UploadSidecar {
-            target: "t1".into(),
-            remote_path: "/r/up".into(),
-            size: stat.len(),
-            mtime: crate::fs_meta::entry_mtime(&stat),
-        };
-        let meta = PathBuf::from(format!("{local_str}.xho_resume"));
-        tokio::fs::write(&meta, serde_json::to_string(&sidecar).unwrap())
-            .await
-            .unwrap();
-        let (loaded, _) = read_upload_sidecar(&local_str, "t1", "/r/up")
-            .await
-            .expect("valid sidecar");
-        assert_eq!(loaded.size, stat.len());
+            // Downloading into a symlinked parent dir (like macOS `/tmp -> /private/tmp`)
+            // MUST succeed.
+            let safe_target = symlink_root.join("hosts");
+            assert!(
+                ensure_no_symlink_escape(&symlink_root, &safe_target)
+                    .await
+                    .is_ok()
+            );
 
-        // Rewrite the source: size/mtime no longer match → no resume.
-        tokio::fs::write(&local, b"changed-content").await.unwrap();
-        assert!(
-            read_upload_sidecar(&local_str, "t1", "/r/up")
-                .await
-                .is_none()
-        );
+            // Downloading through a symlink *inside* the destination root MUST fail.
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let interior_link = real_dir.join("escape");
+            std::os::unix::fs::symlink(&outside, &interior_link).unwrap();
+            let evil_target = symlink_root.join("escape").join("pwned");
+            assert!(
+                ensure_no_symlink_escape(&symlink_root, &evil_target)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1151,14 +1308,19 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect()
         };
-        // Full length and arbitrary prefixes (incl. non-multiples of the
-        // 64 KiB read buffer).
         assert_eq!(prefix_sha256(&path_str, 5000).await.unwrap(), expect(5000));
         assert_eq!(prefix_sha256(&path_str, 1234).await.unwrap(), expect(1234));
         assert_eq!(prefix_sha256(&path_str, 1).await.unwrap(), expect(1));
-        // Asking for more than the file has yields None (never a partial
-        // read that could falsely match).
         assert!(prefix_sha256(&path_str, 5001).await.is_none());
+    }
+
+    #[test]
+    fn remote_source_name_handles_windows_drive_roots() {
+        assert_eq!(remote_source_name("C:/"), "download");
+        assert_eq!(remote_source_name("/C:/"), "download");
+        assert_eq!(remote_source_name(r"C:\"), "download");
+        assert_eq!(remote_source_name("C:/Users/grayd/test.txt"), "test.txt");
+        assert_eq!(remote_source_name("/tmp/foo.bin"), "foo.bin");
     }
 
     #[test]
@@ -1179,7 +1341,6 @@ mod tests {
 
     #[test]
     fn parse_remote_spec_rejects_windows_drive_paths() {
-        // A drive-letter colon must not be parsed as a host:path separator.
         assert_eq!(parse_remote_spec(r"C:\Users\me\file.txt"), None);
         assert_eq!(parse_remote_spec("C:/Users/me/file.txt"), None);
         assert_eq!(parse_remote_spec(r"D:\tmp\dir"), None);
@@ -1187,11 +1348,16 @@ mod tests {
 
     #[test]
     fn parse_remote_spec_supports_remote_windows_path() {
-        // `host:C:\Users\x` — remote is a Windows target; the path is carried
-        // in normalized forward-slash form (`C:/Users/x`).
         assert_eq!(
             parse_remote_spec(r"win-srv:C:\Users\x"),
             Some(("win-srv".to_string(), "C:/Users/x".to_string()))
+        );
+        assert_eq!(
+            parse_remote_spec(r"grayd@192.168.5.127:C:\Users\grayd\test.txt"),
+            Some((
+                "grayd@192.168.5.127".to_string(),
+                "C:/Users/grayd/test.txt".to_string()
+            ))
         );
     }
 }
