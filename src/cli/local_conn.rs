@@ -40,7 +40,7 @@ pub(crate) struct LocalAuthInterceptor {
 }
 
 impl LocalAuthInterceptor {
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(crate) fn none() -> Self {
         Self { token: None }
     }

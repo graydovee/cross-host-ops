@@ -109,6 +109,7 @@ fn instance_lock_rejects_second_daemon_and_preserves_replaced_unix_socket() {
     let lock_path = InstanceLock::default_lock_path(dir.path());
     let config_path = dir.path().join("config.toml");
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut first = InstanceLock::acquire(&lock_path, &config_path, "unix:///tmp/test.sock")
         .expect("first InstanceLock acquisition must succeed");
 
@@ -437,13 +438,53 @@ async fn local_pty_session_drop_reaps_shell_and_leaks_zero_ptmx_fds() {
     use tower::service_fn;
     use xho::protocol::rpc;
 
-    fn count_open_fds() -> usize {
-        for dir in ["/dev/fd", "/proc/self/fd"] {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                return entries.count();
-            }
+    fn count_open_ptmx_fds() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .filter(|entry| {
+                    std::fs::read_link(entry.path())
+                        .map(|target| target.to_string_lossy().ends_with("/ptmx"))
+                        .unwrap_or(false)
+                })
+                .count()
         }
-        0
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .filter(|entry| {
+                    let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
+                        return false;
+                    };
+                    let mut buf = [0u8; libc::PATH_MAX as usize];
+                    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+                    if rc != 0 {
+                        return false;
+                    }
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    std::str::from_utf8(&buf[..end])
+                        .map(|s| s.ends_with("/ptmx"))
+                        .unwrap_or(false)
+                })
+                .count()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            for dir in ["/dev/fd", "/proc/self/fd"] {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    return entries.count();
+                }
+            }
+            0
+        }
     }
 
     // Spin up an in-process XhoRpcServer with `_self` enabled via proxy.enable.
@@ -505,7 +546,7 @@ async fn local_pty_session_drop_reaps_shell_and_leaks_zero_ptmx_fds() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let baseline_fds = count_open_fds();
+    let baseline_ptmx = count_open_ptmx_fds();
     let pid_file = dir.path().join("child.pid");
 
     {
@@ -568,10 +609,10 @@ async fn local_pty_session_drop_reaps_shell_and_leaks_zero_ptmx_fds() {
         "orphan PTY shell pid {child_pid} survived session drop"
     );
 
-    let after_fds = count_open_fds();
+    let after_ptmx = count_open_ptmx_fds();
     assert!(
-        after_fds <= baseline_fds,
-        "FD leak detected after PTY drop: baseline={baseline_fds}, after={after_fds}"
+        after_ptmx <= baseline_ptmx,
+        "PTY master FD leak detected after PTY drop: baseline={baseline_ptmx}, after={after_ptmx}"
     );
 
     drop(tx);

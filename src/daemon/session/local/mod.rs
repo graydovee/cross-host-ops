@@ -773,13 +773,57 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_pty_session_leaks_no_ptmx_or_orphan_shell() {
-        fn count_open_fds() -> usize {
-            for dir in ["/dev/fd", "/proc/self/fd"] {
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    return entries.count();
-                }
+        /// Count open `/dev/ptmx` FDs in this process so sibling unit tests
+        /// running in parallel (opening temp files/sockets) cannot cause false
+        /// FD-leak positives.
+        fn count_open_ptmx_fds() -> usize {
+            #[cfg(target_os = "linux")]
+            {
+                let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+                    return 0;
+                };
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        std::fs::read_link(entry.path())
+                            .map(|target| target.to_string_lossy().ends_with("/ptmx"))
+                            .unwrap_or(false)
+                    })
+                    .count()
             }
-            0
+            #[cfg(target_os = "macos")]
+            {
+                let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+                    return 0;
+                };
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>()
+                        else {
+                            return false;
+                        };
+                        let mut buf = [0u8; libc::PATH_MAX as usize];
+                        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+                        if rc != 0 {
+                            return false;
+                        }
+                        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        std::str::from_utf8(&buf[..end])
+                            .map(|s| s.ends_with("/ptmx"))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                for dir in ["/dev/fd", "/proc/self/fd"] {
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        return entries.count();
+                    }
+                }
+                0
+            }
         }
 
         // Warm up once to avoid one-time runtime/libc FD allocations skewing
@@ -798,7 +842,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let baseline_fds = count_open_fds();
+        let baseline_ptmx = count_open_ptmx_fds();
         let pid_file = std::env::temp_dir().join(format!(
             "xho-ptmx-leak-test-{}.pid",
             uuid::Uuid::new_v4().simple()
@@ -855,10 +899,10 @@ mod tests {
             "orphan PTY child pid {child_pid} survived session drop"
         );
 
-        let after_fds = count_open_fds();
+        let after_ptmx = count_open_ptmx_fds();
         assert!(
-            after_fds <= baseline_fds,
-            "FD leak detected after PTY session drop: baseline={baseline_fds}, after={after_fds}"
+            after_ptmx <= baseline_ptmx,
+            "PTY master FD leak detected after session drop: baseline={baseline_ptmx}, after={after_ptmx}"
         );
     }
 
