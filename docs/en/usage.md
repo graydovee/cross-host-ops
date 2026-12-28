@@ -14,10 +14,12 @@ Generated binaries: `target/release/xho` and `target/release/xhod`
 ### Download from GitHub Release
 
 Each push of a `v*` tag automatically publishes binaries for the following platforms:
-- `x86_64-unknown-linux-musl`
-- `aarch64-unknown-linux-musl`
-- `x86_64-apple-darwin`
-- `aarch64-apple-darwin`
+- `x86_64-unknown-linux-musl` (`.tar.gz`)
+- `aarch64-unknown-linux-musl` (`.tar.gz`)
+- `x86_64-apple-darwin` (`.tar.gz`)
+- `aarch64-apple-darwin` (`.tar.gz`)
+- `x86_64-pc-windows-msvc` (`.zip`)
+- `aarch64-pc-windows-msvc` (`.zip`)
 
 ### Docker
 
@@ -154,6 +156,10 @@ xho cp --timeout 60s -r ./project host1:/opt/
 # interrupted attempts keep their partial data, and re-running the SAME
 # command continues from the recorded offset instead of starting over
 xho cp --resume big.tar.gz host1:/data/big.tar.gz
+
+# Windows OpenSSH target paths (drive letters and relative paths)
+xho cp ./app.exe win1:C:/Users/admin/app.exe
+xho cp win1:C:\Users\admin\out.log ./out.log
 ```
 
 Resume details (`--resume/-c`, opt-in per invocation; without it failed copies
@@ -341,13 +347,20 @@ authorized_keys_path = "~/.xho/authorized_keys"
 # only accept short-lived tokens issued via `xho token gen` on this host.
 # bootstrap_token = "vault:bootstrap_token"
 
+[server.proxy]
+enable = true
+# Defaults to loopback ("127.0.0.1:2222"); set "0.0.0.0:2222" to expose remotely
+listen_addr = "127.0.0.1:2222"
+host_key_path = "~/.xho/host_key"
+authorized_keys_path = "~/.xho/proxy_authorized_keys"
+
 [ssh]
 server_config_path = "~/.xho/server.toml"
 # Host-key policy for outbound SSH: "ask" (default) | "accept-new" | "strict"
 host_key_policy = "ask"
 known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
-pty = true
+tty = false
 connect_timeout = "10s"
 keepalive_interval = "30s"
 max_idle_time = "10m"
@@ -405,6 +418,13 @@ user = "dba"
 # A password can be a plaintext string or a secret reference (see "Secret
 # Management" below). The reference form is recommended.
 password = "vault:server.db1.password"
+
+# Windows OpenSSH target (also auto-detected from OpenSSH_for_Windows banner)
+[servers.win1]
+host = "10.0.1.30"
+user = "admin"
+os = "windows"        # "posix" | "windows" (inferred when shell is powershell/pwsh/cmd)
+shell = "powershell"  # "powershell" | "pwsh" | "cmd"
 ```
 
 Authentication priority: `password > identity_file > defaults.identity_file`

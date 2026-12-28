@@ -32,3 +32,11 @@ host = "192.0.2.20"
 user = "dba"
 # After `xho secret set server.db.password` (or `xho secret encrypt`):
 password = "vault:server.db.password"
+
+# Windows OpenSSH target (auto-detected from the OpenSSH_for_Windows banner even
+# without `os`, or set explicitly to pick the PowerShell/cmd shell dialect):
+# [servers.winbox]
+# host = "192.0.2.30"
+# user = "admin"
+# os = "windows"            # "posix" | "windows" (inferred if shell is powershell/pwsh/cmd)
+# shell = "powershell"      # "powershell" | "pwsh" | "cmd"

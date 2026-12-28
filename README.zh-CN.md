@@ -41,14 +41,14 @@
 `xho` 支持 **Linux、macOS 和 Windows**，CLI 与本地 daemon 之间的控制通道按平台有不同的默认实现：
 
 - **Linux / macOS** — CLI 通过 **Unix domain socket**（`~/.xho/xhod.sock`）连接本地 daemon，这是默认行为，无需配置。
-- **Windows** — 控制通道默认使用 **TCP loopback**。daemon 绑定 `127.0.0.1:0`（由操作系统分配端口），并把实际地址和 PID 写入锁文件（`~/.xho/xhod.tcp`）供 CLI 读取。这样彻底避免固定端口冲突，也不依赖 Unix socket 路径语义。
+- **Windows** — 控制通道默认使用**带令牌鉴权的 TCP loopback**。daemon 绑定 `127.0.0.1:0`（由操作系统分配端口），并把实际地址、PID 与每次启动生成的本地鉴权令牌写入仅所有者可读的锁文件（`~/.xho/xhod.tcp`）供 CLI 读取。这样彻底避免固定端口冲突，也不依赖 Unix socket 路径语义。
 
 两种平台都可以通过 `[server.local]`（daemon 侧）和 `[local]`（client 侧）的 `transport = "unix" | "tcp"` 显式切换传输方式，但 client 与 daemon 必须一致。
 
 **Windows 注意事项：**
-- 本地交互式 PTY 会话（对 `_self` 本机 gateway 执行 `xho exec --tty`）需要 ConPTY 后端（Windows 10 1803+）；基于管道的非交互执行在所有版本可用。
-- 远程操作（连接 Linux 上的 `xhod`、SSH 目标、跳板机）与 Unix 完全一致 —— Windows 机器仅作为客户端。
-- Release 产物以 `.zip` 发布 `xho.exe` / `xhod.exe`（不含 systemd unit）；Linux/macOS 产物为 `.tar.gz`。
+- **原生 Windows 宿主**：本地交互式 PTY 会话（对 `_self` 执行 `xho exec --tty`）使用 ConPTY + Job Object（Windows 10 1803+）保证进程树完整回收；基于管道的非交互执行在所有版本可用。敏感文件自动应用仅所有者可访问的 SDDL ACL 权限。
+- **Windows OpenSSH 远程目标**：通过 `OpenSSH_for_Windows` SSH banner 自动识别（也可在 `server.toml` 中显式指定 `os = "windows"` 或 `shell = "powershell" | "pwsh" | "cmd"`），原生支持 PowerShell/cmd 方言、`xho cp` 的 Windows 盘符/相对路径（`win1:C:\...`、`win1:C:/...`）及透明 SSH 代理访问。
+- Release 产物为 `x86_64` 与 `aarch64` 双架构 `.zip` 发布 `xho.exe` / `xhod.exe`（不含 systemd unit）；Linux/macOS 产物为 `.tar.gz`。
 
 ## 快速开始
 
@@ -134,10 +134,11 @@ sftp -P 2222 <node>@<xhod_host>
 # Daemon 管理（首次使用本来就会自动启动）
 xho daemon start|stop|restart
 
-# 网关管理与密钥引导
+# 网关管理、主机密钥信任与密钥引导
 xho token gen                        # 在 daemon 所在机器上执行
 xho host add prod xho@bastion.example.com:12222 --token <TOKEN>
 xho host login prod --token <TOKEN>  # 客户端换钥匙后重新登记
+xho host trust prod:web1             # 查看/记录目标的 SSH 主机密钥
 
 # 秘密保险库（纯本地文件操作，不经过网络）
 xho secret set db-password
@@ -162,7 +163,7 @@ user = "xho"
 
 [server.proxy]                       # 透明 SSH 代理（面向人，端口 2222）
 enable = true
-listen_addr = "0.0.0.0:2222"
+listen_addr = "127.0.0.1:2222"       # 默认仅本机回环；远程中转机可改为 "0.0.0.0:2222"
 
 [[gateways]]
 name = "prod"
@@ -214,7 +215,7 @@ docker run --rm -p 2222:2222 -p 12222:12222 -v /etc/xho:/etc/xho xhod:latest
 cargo build
 cargo test
 cargo fmt --all
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## 文档

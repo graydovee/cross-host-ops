@@ -40,7 +40,7 @@ vice versa):
 |------|--------|----------|----------|---------|
 | **2222** | Transparent proxy (`ProxySshServer`) | `proxy_authorized_keys` | target node name | Human `ssh`/`scp`/`sftp`/`rsync` — no xho client needed |
 | **12222** | Control plane (`RemoteSshServer`) | `authorized_keys` | `xho` (single) | daemon↔daemon `xho-rpc`/`xho-reverse` subsystems + `OpenSession` multi-hop |
-| Unix socket | gRPC | (local) | — | local `xho` CLI ↔ daemon |
+| Unix socket / TCP | gRPC | (local) | — | local `xho` CLI ↔ daemon (`~/.xho/xhod.sock` on Unix; authenticated loopback `~/.xho/xhod.tcp` on Windows) |
 
 > **v0.4.0 migration:** the control plane moved `2222 → 12222` to free 2222 for
 > the transparent proxy. Update existing `[[gateways]]` `address` values and
@@ -88,12 +88,12 @@ once and record it; the transparent proxy never prompts, so pre-trust a target
 with `xho host trust <target>` (add `--replace` only after verifying a key
 change). Refusals exit `126` and name the exact trust command.
 
-**Enable it** (on by default):
+**Enable it** (on by default, loopback-only unless changed):
 
 ```toml
 [server.proxy]
 enable = true
-listen_addr = "0.0.0.0:2222"
+listen_addr = "127.0.0.1:2222"                     # set "0.0.0.0:2222" on remote jump hosts
 host_key_path = "~/.xho/host_key"                  # may share the control-plane host key
 authorized_keys_path = "~/.xho/proxy_authorized_keys"
 # sftp_server_path = "/usr/lib/openssh/sftp-server" # auto-detected when unset
@@ -160,7 +160,9 @@ xho daemon start|stop|restart
 
 Combined `-it` = allocate PTY + forward stdin (interactive mode when both are TTY).
 
-A global `-y/--yes` auto-confirms review prompts (exec/cp) instead of asking.
+Global flags (placed **before** the subcommand): `-y/--yes` auto-confirms review
+prompts (exec/cp), and `--output=json` emits stable NDJSON across all
+subcommands (`xho --output=json status`, `xho --output=json ls`, etc.).
 
 ### Command modes
 
@@ -235,17 +237,23 @@ xho cp --resume big.tar.gz prod-xhod:web1:/data/big.tar.gz
 
 # Timeout protection
 xho exec --timeout 60s web1 -- ./long-task.sh
+
+# Windows OpenSSH target (banner auto-detected; supports PowerShell/cmd & drive paths)
+xho exec win1 -- hostname
+xho cp ./app.exe win1:C:/Users/admin/app.exe
+xho cp win1:C:/Users/admin/out.log ./out.log
 ```
 
 ## Notes
 
 - Daemon auto-starts on first command; no manual `daemon start` needed
 - Use `--` separator when remote args start with `-`
-- Single command without `--` is wrapped in `sh -c`
+- Single command without `--` is wrapped in the target's shell (`sh -c` on POSIX; PowerShell/cmd on Windows OpenSSH)
 - `xho ls --refresh` bypasses server list cache
-- The transparent proxy (port 2222) is enabled by default; set
+- The transparent proxy (port 2222) is enabled by default on `127.0.0.1:2222` (set `0.0.0.0:2222` on remote hubs); set
   `[server.remote].enable = true` (port 12222) when other xhod instances or
   `xho` clients connect to this daemon
+- Windows targets are auto-detected via the `OpenSSH_for_Windows` SSH banner (or explicitly via `os = "windows"` / `shell = "powershell" | "pwsh" | "cmd"` in `server.toml`); `xho cp` accepts `target:C:\...`, `target:C:/...`, and relative paths
 - v0.4.0 moved the control plane 2222→12222; old `[[gateways]]` addresses or
   `reverse_proxy.server_address` ending in `:2222` must be updated to `:12222`
 - Jumpserver targets have no sftp subsystem: file copy runs over the interactive

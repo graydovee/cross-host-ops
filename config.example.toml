@@ -37,7 +37,8 @@
 # socket_path = "/var/run/xho/xhod.sock"
 # tcp_bind — used when transport = "tcp"; port 0 lets the OS pick a free port.
 # tcp_bind = "127.0.0.1:0"
-# tcp_lock_file — records the daemon's actual TCP address + PID for the CLI.
+# tcp_lock_file — records the daemon's actual TCP address, PID, and per-run
+# local auth token (`x-xho-local-token`) for the CLI (owner-only permissions).
 # tcp_lock_file = "~/.xho/xhod.tcp"
 
 # [server.remote]
@@ -54,8 +55,9 @@
 # [server.proxy]
 # Transparent SSH proxy: human-facing ssh/scp/sftp. v0.4.0 new feature.
 # SSH username = target node name; auth via separate proxy_authorized_keys.
+# Defaults to loopback ("127.0.0.1:2222"); set "0.0.0.0:2222" on remote hubs.
 # enable = true
-# listen_addr = "0.0.0.0:2222"
+# listen_addr = "127.0.0.1:2222"
 # host_key_path = "~/.xho/host_key"
 # authorized_keys_path = "~/.xho/proxy_authorized_keys"
 # sftp_server_path — explicit path to sftp-server binary; auto-detected when unset.
@@ -80,7 +82,7 @@
 #   "<name>"      — route through the named [[gateways]] entry
 # Default: ["local"]
 # fallback = ["local", "corp-jump"]
-# tty = true
+# tty = false
 # stdin = false
 # auto_tty_detect = true
 # connect_timeout = "10s"

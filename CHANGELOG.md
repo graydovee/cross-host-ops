@@ -17,6 +17,10 @@
      Entries are grouped per released version (## v0.x.y matching a git tag); released sections are frozen.
      While the next tag is undecided, write new entries under ## v0.5.7 and rename it when the tag is cut. -->
 
+## latest
+
+- 2026-12-28 [docs] Updated README, usage/architecture guides, config examples, and the `xho-remote-ops` skill to match v0.5.12 behavior (Windows support, default config values, and `deploy.sh` typo fix).
+
 ## v0.5.12
 
 - 2026-12-22 [bug] Fixed the 100% CPU `russh` busy-spin, duplicate `cli_spawned` daemons, reverse-proxy 10s reconnect storms, and leaked `/dev/ptmx` file descriptors via `russh 0.66`, cancellable SSH handshakes, exclusive daemon/spawn locks, supervised shutdown/signals, and single-FD local PTY teardown.

@@ -41,14 +41,14 @@ Remote command execution, file copy, and a **transparent SSH proxy**, brokered b
 `xho` runs on **Linux, macOS, and Windows**, with platform-specific defaults for the local control channel between the CLI and daemon:
 
 - **Linux / macOS** — the CLI talks to the local daemon over a **Unix-domain socket** (`~/.xho/xhod.sock`). This is the default and requires no configuration.
-- **Windows** — the control channel uses a **TCP loopback** listener by default. The daemon binds `127.0.0.1:0` (OS-assigned port) and publishes the actual address plus its PID to a lock file (`~/.xho/xhod.tcp`) that the CLI reads. This avoids fixed-port conflicts and works without Unix socket path semantics.
+- **Windows** — the control channel uses an **authenticated TCP loopback** listener by default. The daemon binds `127.0.0.1:0` (OS-assigned port) and publishes the actual address, PID, and per-run auth token to an owner-only lock file (`~/.xho/xhod.tcp`) that the CLI reads. This avoids fixed-port conflicts and works without Unix socket path semantics.
 
 Both platforms can switch transport explicitly via `[server.local]` (daemon) and `[local]` (client) `transport = "unix" | "tcp"`. The transport must match between client and daemon.
 
 **Windows notes:**
-- Local interactive PTY sessions (`xho exec --tty` against the `_self` localhost gateway) require the ConPTY backend (Windows 10 1803+); pipe-based execution works on all versions.
-- Remote operations (connecting to a Linux `xhod`, SSH targets, jumpserver) work identically to Unix — the Windows machine acts as a client.
-- Releases publish `xho.exe` / `xhod.exe` as a `.zip` (no systemd unit); Linux/macOS releases are `.tar.gz`.
+- **Native Windows hosts**: local interactive PTY sessions (`xho exec --tty` against `_self`) use ConPTY + Job Objects (Windows 10 1803+) for clean process-tree teardown; pipe-based execution works on all versions. Sensitive files use owner-only SDDL DACLs.
+- **Windows OpenSSH remote targets**: auto-detected from the `OpenSSH_for_Windows` SSH banner (or explicitly set via `os = "windows"` / `shell = "powershell" | "pwsh" | "cmd"` in `server.toml`). Supports PowerShell/cmd shell dialects, `xho cp` with Windows drive/relative paths (`win1:C:\...`, `win1:C:/...`), and transparent SSH proxy access.
+- Releases publish `xho.exe` / `xhod.exe` as a `.zip` for both `x86_64` and `aarch64` (no systemd unit); Linux/macOS releases are `.tar.gz`.
 
 ## Quick Start
 
@@ -134,10 +134,11 @@ sftp -P 2222 <node>@<xhod_host>
 # Daemon management (auto-starts on first use anyway)
 xho daemon start|stop|restart
 
-# Gateway administration + key bootstrap
+# Gateway administration, host-key trust & key bootstrap
 xho token gen                        # run on the daemon host
 xho host add prod xho@bastion.example.com:12222 --token <TOKEN>
 xho host login prod --token <TOKEN>  # re-enroll a changed client key
+xho host trust prod:web1             # inspect/record a target's SSH host key
 
 # Secrets vault (local file ops, nothing crosses the wire)
 xho secret set db-password
@@ -162,7 +163,7 @@ user = "xho"
 
 [server.proxy]                       # transparent SSH proxy (human-facing, port 2222)
 enable = true
-listen_addr = "0.0.0.0:2222"
+listen_addr = "127.0.0.1:2222"       # default loopback; use "0.0.0.0:2222" on remote hubs
 
 [[gateways]]
 name = "prod"
@@ -214,7 +215,7 @@ Pushing a `v*` tag automatically publishes multi-platform binaries (Linux musl, 
 cargo build
 cargo test
 cargo fmt --all
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Documentation

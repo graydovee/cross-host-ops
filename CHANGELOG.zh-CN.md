@@ -7,6 +7,10 @@
      条目按发布版本分组（## v0.x.y 对应 git tag），已发布小节冻结；下一版未定稿时写入 ## v0.5.7。
      完整规则见 AGENTS.md 与 CHANGELOG.md 头部注释。 -->
 
+## latest
+
+- 2026-12-28 [docs] 同步更新中英文 README、使用与架构文档、配置示例及 `xho-remote-ops` skill 以对齐 v0.5.12 行为（含 Windows 支持、默认配置值与 `deploy.sh` 拼写修复）。
+
 ## v0.5.12
 
 - 2026-12-22 [bug] 修复 `russh` 100% CPU 忙转、重复拉起多个 `cli_spawned` 守护进程、reverse proxy 每 10 秒重连风暴及 `/dev/ptmx` 句柄泄漏问题：升级 `russh 0.66` 并引入可取消握手、互斥实例/启动锁、结构化信号关闭与单 FD 本地 PTY 回收。

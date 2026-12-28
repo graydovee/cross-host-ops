@@ -14,10 +14,12 @@ cargo build --release
 ### 从 GitHub Release 下载
 
 每次推送 `v*` tag 会自动发布以下平台的二进制：
-- `x86_64-unknown-linux-musl`
-- `aarch64-unknown-linux-musl`
-- `x86_64-apple-darwin`
-- `aarch64-apple-darwin`
+- `x86_64-unknown-linux-musl`（`.tar.gz`）
+- `aarch64-unknown-linux-musl`（`.tar.gz`）
+- `x86_64-apple-darwin`（`.tar.gz`）
+- `aarch64-apple-darwin`（`.tar.gz`）
+- `x86_64-pc-windows-msvc`（`.zip`）
+- `aarch64-pc-windows-msvc`（`.zip`）
 
 ### Docker
 
@@ -103,6 +105,12 @@ xho exec --no-shell <target> -- /bin/ls
 xho exec remote-xhod:web1 -- hostname
 ```
 
+#### 命令模式
+
+- **`--` 参数模式** — `--` 之后的所有词都作为字面量参数传递：不做通配符展开，也不按 shell 元字符解释。含空格的词仍是一个完整参数（例如程序名），绝不会被当作 shell 代码。在直连与 localhost 目标上仍可按 `--shell`/`--no-shell` 包装进交互 shell 以加载 rc/alias，但每个词始终保持单个字面量词。
+- **引号单串模式** — `xho exec <target> '<shell 代码>'`（不带 `--` 的单个参数）会作为 shell 代码交给目标 shell（POSIX 为 `sh`，Windows OpenSSH 为 PowerShell/cmd）执行，转义只需写一层。
+- `--shell` / `--no-shell` 仅对直连与 localhost 目标生效；xhod 隧道（`remote-xhod:web1`）、反向代理与 jumpserver 目标会忽略它们，直接以 argv 词执行而不额外包装 shell。
+
 ### 交互模式
 
 当满足以下条件时自动激活：
@@ -147,6 +155,10 @@ xho cp --timeout 60s -r ./project host1:/opt/
 # 断点续传（双向单文件）：中断后保留已传部分，
 # 重跑同一命令即从断点继续，不再从头重来
 xho cp --resume big.tar.gz host1:/data/big.tar.gz
+
+# Windows OpenSSH 目标路径（支持盘符路径与相对路径）
+xho cp ./app.exe win1:C:/Users/admin/app.exe
+xho cp win1:C:\Users\admin\out.log ./out.log
 ```
 
 续传细节（`--resume/-c`，按次开启；不带该标志时失败的复制会清理残留部分文件）：
@@ -309,13 +321,20 @@ authorized_keys_path = "~/.xho/authorized_keys"
 # 支持明文或 vault:/env:/file: 引用；不写则只接受 `xho token gen` 签发的短期 token
 # bootstrap_token = "vault:bootstrap_token"
 
+[server.proxy]
+enable = true
+# 默认仅绑定本机回环（"127.0.0.1:2222"）；远程中转机可改为 "0.0.0.0:2222"
+listen_addr = "127.0.0.1:2222"
+host_key_path = "~/.xho/host_key"
+authorized_keys_path = "~/.xho/proxy_authorized_keys"
+
 [ssh]
 server_config_path = "~/.xho/server.toml"
 # 出站 SSH 的主机 key 策略："ask"（默认）| "accept-new" | "strict"
 host_key_policy = "ask"
 known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
-pty = true
+tty = false
 connect_timeout = "10s"
 keepalive_interval = "30s"
 max_idle_time = "10m"
@@ -370,6 +389,13 @@ user = "deploy"
 host = "10.0.1.20"
 user = "dba"
 password = "vault:server.db1.password"   # 密钥引用，而非明文
+
+# Windows OpenSSH 目标（也可从 OpenSSH_for_Windows banner 自动识别）
+[servers.win1]
+host = "10.0.1.30"
+user = "admin"
+os = "windows"        # "posix" | "windows"（shell 为 powershell/pwsh/cmd 时自动推断）
+shell = "powershell"  # "powershell" | "pwsh" | "cmd"
 ```
 
 认证优先级：`password > identity_file > defaults.identity_file`

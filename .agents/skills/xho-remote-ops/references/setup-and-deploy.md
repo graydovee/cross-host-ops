@@ -76,7 +76,7 @@ Release asset pattern (for systemd/bare/local; target is auto-detected):
 ```
 https://github.com/graydovee/cross-host-ops/releases/download/<tag>/cross-host-ops-<tag>-<target>.tar.gz
 ```
-Windows ships a zip (`cross-host-ops-<tag>-<x86_64|aarch64>-pc-windows-msvc.zip`) with `xho.exe`/`xdhod.exe`; `deploy.sh --local` handles it automatically under Git Bash.
+Windows ships a zip (`cross-host-ops-<tag>-<x86_64|aarch64>-pc-windows-msvc.zip`) with `xho.exe`/`xhod.exe`; `deploy.sh --local` handles it automatically under Git Bash.
 
 ## Token-based bootstrap
 

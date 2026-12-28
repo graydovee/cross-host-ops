@@ -293,9 +293,9 @@ if [[ "$MODE" == "local" ]]; then
     echo "==> Installing built binaries to ${PREFIX}"
     mkdir -p "$PREFIX"
     if [[ -f "$bindir/xho.exe" ]]; then
-      install -m 0755 "$bindir/xho.exe" "$bindir/xdhod.exe" "$PREFIX/"
+      install -m 0755 "$bindir/xho.exe" "$bindir/xhod.exe" "$PREFIX/"
     else
-      install -m 0755 "$bindir/xho" "$bindir/xdhod" "$PREFIX/"
+      install -m 0755 "$bindir/xho" "$bindir/xhod" "$PREFIX/"
     fi
   else
     # Run INSTALL_CORE locally (it downloads + installs; systemd steps are inert locally).

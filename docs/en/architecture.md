@@ -9,9 +9,9 @@ Cross Host Ops (xho) is a Rust-based remote command execution and file copy tool
 
 The CLI does not connect to target machines directly. Instead, it submits requests to the local daemon via gRPC, and the daemon handles all scheduling. The daemon has **three listeners** sharing the same RPC handling logic:
 
-- **Local entry**: Unix Socket (`~/.xho/xhod.sock`), used by the local `xho` client.
+- **Local entry**: Unix Socket (`~/.xho/xhod.sock`) on Unix, or authenticated loopback TCP (`~/.xho/xhod.tcp` + `x-xho-local-token`) on Windows, used by the local `xho` client.
 - **Control plane**: SSH Server (default TCP:**12222**), used by another machine's `xhod` as a stepping stone, by reverse-proxy node registration, and by multi-hop tunnels.
-- **Transparent proxy**: SSH Server (default TCP:**2222**), used directly by humans with plain `ssh`/`scp`/`sftp` (see the Transparent SSH Proxy section below).
+- **Transparent proxy**: SSH Server (default `127.0.0.1:2222`), used directly by humans with plain `ssh`/`scp`/`sftp` (see the Transparent SSH Proxy section below).
 
 The daemon uses the **Gateway** abstraction to unify three ways of reaching targets: direct SSH, remote xhod (SSH subsystem + gRPC), and jumpserver (interactive menu bastion).
 
@@ -232,7 +232,7 @@ Four implementations (one per transport, not per feature):
 | Implementation | Transport | Notes |
 |---|---|---|
 | `DirectSshSession` (`direct.rs`) | Raw russh client channel | Byte-perfect scp/sftp/exec/pty. Exit status via `Handler::exit_status` callback (russh drops it from `channel.wait()`). |
-| `LocalSession` (`local.rs`) | Local PTY + spawned `sftp-server` | Full shell/exec/sftp for `_self` targets. |
+| `LocalSession` (`local/`) | Local PTY (`unix.rs` openpty / `windows.rs` ConPTY + Job Objects) + spawned `sftp-server` | Full shell/exec/sftp for `_self` targets on both Unix and Windows. |
 | `TunneledSession` (`tunnel.rs`) | OpenSession RPC over control plane | Multi-hop: `ssh → local proxy → control plane → remote xhod → machine`. Recursive. |
 | `JumpserverSession` (`jumpserver.rs`) | Wraps `JumpserverGateway` menu engine | Exec streams via prompt detection (exit code = 0); file copy over the PTY shell uses UUID-sentinel framing with **line-wrapped base64 payloads only** (`shell_copy.rs` + `b64.rs`) — structured raw binary can wedge bastion content inspection; copy exit codes travel in the END marker. |
 
@@ -265,9 +265,9 @@ Enables transparent `ssh`/`scp` to reach machines **behind another xhod**: `ssh 
 
 | Port | Service | Auth | Purpose |
 |------|---------|------|---------|
-| **2222** | `ProxySshServer` | `proxy_authorized_keys` (human pubkey, username=target) | Transparent `ssh`/`scp`/`sftp` |
+| **2222** (default `127.0.0.1:2222`) | `ProxySshServer` | `proxy_authorized_keys` (human pubkey, username=target) | Transparent `ssh`/`scp`/`sftp` |
 | **12222** | `RemoteSshServer` (control plane) | `authorized_keys` (machine pubkey, user=xho) | `xho-rpc` + `xho-reverse` subsystems + `OpenSession` RPC |
-| Unix socket | gRPC | (local) | CLI ↔ daemon |
+| Unix socket / loopback TCP | gRPC | Unix file perms / `x-xho-local-token` | CLI ↔ daemon |
 
 ## Authentication (`auth.rs`)
 
@@ -305,13 +305,14 @@ pub struct AuthPrompt {
 ### `shell.rs` (`src/daemon/shell.rs`)
 
 Pure command-building utilities, reused by every backend:
-- `shell_quote()` / `build_remote_command()` / `build_final_command()` — argv quoting + shell wrapping
-- `wrap_in_shell()` — Wraps as `<shell> -ic '…'` (bash/zsh) or `<shell> -c '…'` (others)
+- `ShellDialect` (`Posix` / `PowerShell` / `Cmd`) — adapts quoting & invocation for POSIX targets and Windows OpenSSH targets (auto-detected via `OpenSSH_for_Windows` banner or `server.toml` `os`/`shell`)
+- `shell_quote()` / `build_remote_command()` / `build_final_command()` — argv quoting + shell wrapping (PowerShell uses `-NoProfile -OutputFormat Text -EncodedCommand`)
+- `wrap_in_shell()` — Wraps as `<shell> -ic '…'` (bash/zsh) or `<shell> -c '…'` (other POSIX shells)
 - `resolve_shell()` — Shell resolution priority: --no-shell > --shell > server.toml > defaults
 
-### `jumpserver_engine.rs` (`src/daemon/jumpserver_engine.rs`)
+### `jumpserver_engine/` (`src/daemon/jumpserver_engine/`)
 
-Jumpserver-specific PTY engine — owns the `PtyShell`, menu navigation, asset table parsing, prompt detection, and sentinel-free streaming. Used only by `JumpserverGateway` and `JumpserverSession`; no other backend sees it.
+Jumpserver-specific PTY engine (`mod.rs`, `pty_shell.rs`, `menu.rs`, `sentinel.rs`) — owns the `PtyShell`, menu navigation, asset table parsing, prompt detection, and sentinel-free streaming. Used only by `JumpserverGateway` and `JumpserverSession`; no other backend sees it.
 
 ## Connection Management (`src/daemon/connection_manager.rs`)
 
@@ -427,11 +428,15 @@ user = "xho"
 host_key_path = "~/.xho/host_key"
 authorized_keys_path = "~/.xho/authorized_keys"
 
+[server.proxy]
+enable = true
+listen_addr = "127.0.0.1:2222"
+
 [ssh]
 server_config_path = "~/.xho/server.toml"
 fallback = ["local", "corp-jump"]
-pty = true
-connect_timeout = "30s"
+tty = false
+connect_timeout = "10s"
 max_idle_time = "10m"
 max_connections_per_ip = 10
 
@@ -451,9 +456,11 @@ user = "user@example.com"
 identity_file = "~/.ssh/id_rsa"
 
 [review]
-enable = true
 endpoint = "https://api.deepseek.com/v1/chat/completions"
 model = "deepseek-v4-flash"
+
+[review.exec]
+enable = true
 ```
 
 `AppConfig` fields: `server` (`ServerConfig`), `ssh` (`SshConfig`), `copy` (`CopyConfig`), `review` (`ReviewConfig`), `audit` (`AuditConfig`), `secret` (`SecretConfig`), `reverse_proxy` (`ReverseProxyClientConfig`), `gateways` (`Vec<GatewayConfig>`).
@@ -488,27 +495,45 @@ src/
 │   ├── xho.rs              # CLI entrypoint
 │   └── xhod.rs             # Daemon entrypoint
 ├── cli/                    # CLI logic (argument parsing, interactive mode, raw mode, copy/exec)
-│   ├── mod.rs  args.rs  client.rs  copy.rs  daemon.rs
-│   ├── exec.rs  host.rs  output.rs  progress.rs  prompt.rs
+│   ├── mod.rs  args.rs  bootstrap.rs  client.rs  copy.rs  daemon.rs
+│   ├── exec.rs  host.rs  local_conn.rs  output.rs  progress.rs  prompt.rs
+│   ├── secret.rs  token.rs  tty.rs  tty_unix.rs  tty_windows.rs
 ├── config.rs               # AppConfig (shared library entry)
 ├── config/                 # Configuration types
 │   ├── audit.rs  client.rs  copy.rs  duration.rs  gateway.rs
 │   ├── inventory.rs  mfa.rs  path.rs  review.rs  reverse_proxy.rs
 │   ├── secret.rs  server.rs  ssh.rs
-├── oversight/              # Unified oversight layer (v0.5.5)
+├── oversight/              # Unified oversight layer
 │   ├── mod.rs              # Oversight facade over all operation surfaces
 │   ├── audit.rs            # JSON-Lines audit trail (identity + result per op)
 │   └── review.rs           # LLM command/copy review (per-operation configs)
+├── secret/                 # Encrypted secret vault (XChaCha20-Poly1305 + HKDF)
+│   ├── mod.rs              # SecretResolver (vault:/env:/file:)
+│   └── vault.rs            # Vault read/write/rekey
 ├── daemon/                 # Daemon business logic
-│   ├── mod.rs              # Startup, listeners, shutdown, DaemonState, XhoRpcService
+│   ├── mod.rs              # Startup, listeners, SIGHUP reload, shutdown orchestration
+│   ├── state.rs            # DaemonState + gateway lifecycle state
+│   ├── lock.rs             # Exclusive cross-platform InstanceLock + lock metadata
+│   ├── supervisor.rs       # Supervised background task tracking & graceful drain
+│   ├── rpc_service.rs      # XhoRpcService gRPC wiring
+│   ├── exec_handler.rs     # Execute streaming RPC handler
+│   ├── copy_handler.rs     # Copy streaming RPC handler
+│   ├── session_handler.rs  # OpenSession multi-hop tunnel RPC handler
+│   ├── admin_handler.rs    # Status / ListServers / Shutdown / UpdateConfig / Token RPCs
 │   ├── rpc.rs              # Gateway dispatch, process_list_servers
+│   ├── rpc_auth.rs         # Caller-role RPC authorization checks
+│   ├── config_store.rs     # Hot-reloadable config persistence
 │   ├── resolver.rs         # target → Vec<Route>
 │   ├── ssh_server.rs       # RemoteSshServer (control plane), IncomingConn
-│   ├── proxy_server.rs     # ProxySshServer (transparent proxy, port 2222)
+│   ├── ssh_transport.rs    # CancellableStream, OS SO_KEEPALIVE, phased SSH connect timeouts
+│   ├── proxy_server.rs     # ProxySshServer (transparent proxy, default 127.0.0.1:2222)
 │   ├── authorized_keys.rs  # authorized_keys parsing/matching (both stores)
-│   ├── token_store.rs      # in-memory short-lived bootstrap tokens
-│   ├── reverse_client.rs   # node side: dials hub via xho-reverse subsystem
-│   ├── reverse_proxy.rs    # hub side: ReverseProxyRegistry + ReverseProxyGateway
+│   ├── host_key.rs         # Outbound known_hosts verification + host-key inspection
+│   ├── bootstrap.rs        # BootstrapAuthorize RPC helper
+│   ├── oversight_glue.rs   # Bridge between daemon RPC handlers and Oversight
+│   ├── token_store.rs      # In-memory short-lived bootstrap tokens
+│   ├── reverse_client.rs   # Node side: dials hub via xho-reverse subsystem (backoff + jitter)
+│   ├── reverse_proxy.rs    # Hub side: generation-tagged ReverseProxyRegistry + ReverseProxyGateway
 │   ├── connection_manager.rs  # ManagedPool / ManagedSingleton
 │   ├── gateway/            # Gateway abstraction and implementations
 │   │   ├── mod.rs          # Gateway trait, Capabilities, GatewayKind, Route, GatewayError, build_gateways
@@ -520,19 +545,23 @@ src/
 │   ├── session/            # TargetSession trait (per-operation SSH channel contract)
 │   │   ├── mod.rs          # TargetSession trait, SessionEvent, drive_exec, drive_interactive, copy_via_session
 │   │   ├── direct.rs       # DirectSshSession (pooled byte-perfect SSH bridge)
-│   │   ├── local.rs        # LocalSession (PTY + sftp-server for _self)
+│   │   ├── local/          # LocalSession for _self (mod.rs, unix.rs openpty, windows.rs ConPTY + Job Objects)
 │   │   ├── tunnel.rs       # TunneledSession (OpenSession RPC multi-hop tunnel)
 │   │   ├── jumpserver.rs   # JumpserverSession (navigated PTY + raw/shell/sftp)
 │   │   ├── sftp_copy.rs    # SFTP copy driver over subsystem("sftp")
-│   │   ├── shell_copy.rs   # jumpserver shell copy: base64 payloads, resume ledger
-│   │   └── b64.rs          # incremental base64 codec for shell copy
-│   ├── shell.rs            # Pure shell quoting/building utilities (reused by all backends)
-│   └── jumpserver_engine.rs # Jumpserver-specific PtyShell, menu navigation, prompt detection
+│   │   ├── shell_copy.rs   # Jumpserver shell copy: base64 payloads, resume ledger
+│   │   └── b64.rs          # Incremental base64 codec for shell copy
+│   ├── shell.rs            # Pure shell quoting/building utilities (Posix / PowerShell / Cmd)
+│   └── jumpserver_engine/  # Jumpserver-specific PtyShell, menu navigation, prompt detection
+│       ├── mod.rs  pty_shell.rs  menu.rs  sentinel.rs
 ├── copy_frames.rs          # File copy frame encode/decode (shared library)
+├── filepath.rs             # Cross-platform remote/local path normalization (POSIX + Windows)
+├── fs_meta.rs              # Cross-platform file permissions & mtime helpers
+├── secure_fs.rs            # Atomic owner-only file ops (Unix 0600/0700, Windows SDDL DACLs)
 ├── protocol.rs             # gRPC types / internal protocol types (shared library)
 ├── exit_codes.rs           # Exit code handling (shared library)
-├── output.rs               # Output formatting (shared library)
-├── logging.rs              # Log configuration (shared library)
+├── output.rs               # Output formatting / NDJSON helpers (shared library)
+├── logging.rs              # Log configuration & SIGHUP rotation (shared library)
 ├── types.rs                # Shared types (shared library)
 └── lib.rs                  # Module declarations
 proto/

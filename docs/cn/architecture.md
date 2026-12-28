@@ -9,9 +9,9 @@ Cross Host Ops（xho）是一个基于 Rust 的远程命令执行与文件复制
 
 CLI 不直接连接目标机器，而是通过 gRPC 把请求交给本地 daemon，由 daemon 统一调度。daemon 有**三个监听器**，共用同一套 RPC 处理逻辑：
 
-- **本地入口**：Unix Socket（`~/.xho/xhod.sock`），供本机 `xho` 连接。
+- **本地入口**：Unix 下为 Unix Socket（`~/.xho/xhod.sock`），Windows 下为带本地鉴权令牌（`x-xho-local-token`）的 TCP loopback（`~/.xho/xhod.tcp`），供本机 `xho` 连接。
 - **控制面**：SSH Server（默认 TCP:**12222**），供另一台机器的 `xhod` 作跳板接入、反向代理节点注册、多跳隧道使用。
-- **透明代理**：SSH Server（默认 TCP:**2222**），供人类用标准 `ssh`/`scp`/`sftp` 直连 —— 见下文「透明 SSH 代理」一节。
+- **透明代理**：SSH Server（默认 `127.0.0.1:2222`），供人类用标准 `ssh`/`scp`/`sftp` 直连 —— 见下文「透明 SSH 代理」一节。
 
 daemon 通过 **Gateway** 抽象统一三种到达目标的方式：直连 SSH、远程 xhod（SSH subsystem + gRPC）、jumpserver（交互式菜单跳板）。
 
@@ -227,7 +227,7 @@ pub trait TargetSession: Send {
 | 实现 | 传输方式 | 说明 |
 |---|---|---|
 | `DirectSshSession`（`direct.rs`） | russh 池化客户端通道 | byte-perfect scp/sftp/exec/pty。池化的 `client::Handle` 通过 `on_done` 回调返还 lease。 |
-| `LocalSession`（`local.rs`） | 本地 PTY + spawn `sftp-server` | `_self` 目标的完整 shell/exec/sftp。 |
+| `LocalSession`（`local/`） | 本地 PTY（`unix.rs` openpty / `windows.rs` ConPTY + Job Object）+ spawn `sftp-server` | Unix 与 Windows 上 `_self` 目标的完整 shell/exec/sftp。 |
 | `TunneledSession`（`tunnel.rs`） | 控制面 OpenSession RPC | 多跳：`ssh → 本地代理 → 控制面 → 远程 xhod → 机器`。递归。 |
 | `JumpserverSession`（`jumpserver.rs`） | 拥有导航后的 `PtyShell` | exec 通过 prompt 检测流式输出（退出码=0）；文件复制走 PTY shell，载荷**只使用换行分行的 base64**（`shell_copy.rs` + `b64.rs`），UUID 哨兵定界——结构化裸二进制会楔死堡垒机的内容审计；copy 退出码随 END 标记回传。 |
 
@@ -260,9 +260,9 @@ rpc OpenSession(stream SessionRequest) returns (stream SessionResponse);
 
 | 端口 | 服务 | 认证 | 用途 |
 |------|------|------|------|
-| **2222** | `ProxySshServer` | `proxy_authorized_keys`（人类 pubkey，username=目标） | 透明 `ssh`/`scp`/`sftp` |
+| **2222**（默认 `127.0.0.1:2222`） | `ProxySshServer` | `proxy_authorized_keys`（人类 pubkey，username=目标） | 透明 `ssh`/`scp`/`sftp` |
 | **12222** | `RemoteSshServer`（控制面） | `authorized_keys`（机器 pubkey，user=xho） | `xho-rpc` + `xho-reverse` 子系统 + `OpenSession` RPC |
-| Unix socket | gRPC | （本地） | CLI ↔ daemon |
+| Unix socket / loopback TCP | gRPC | Unix 文件权限 / `x-xho-local-token` | CLI ↔ daemon |
 
 ## 认证（`auth.rs`）
 
@@ -300,13 +300,14 @@ pub struct AuthPrompt {
 ### `shell.rs`（`src/daemon/shell.rs`）
 
 纯命令构建工具，所有后端复用：
-- `shell_quote()` / `build_remote_command()` / `build_final_command()` — argv 引用 + shell 包装
-- `wrap_in_shell()` — 包装成 `<shell> -ic '…'`（bash/zsh）或 `<shell> -c '…'`（其他）
+- `ShellDialect`（`Posix` / `PowerShell` / `Cmd`）— 适配 POSIX 目标与 Windows OpenSSH 目标（通过 `OpenSSH_for_Windows` banner 或 `server.toml` 的 `os`/`shell` 自动识别）
+- `shell_quote()` / `build_remote_command()` / `build_final_command()` — argv 引用 + shell 包装（PowerShell 使用 `-NoProfile -OutputFormat Text -EncodedCommand`）
+- `wrap_in_shell()` — 包装成 `<shell> -ic '…'`（bash/zsh）或 `<shell> -c '…'`（其他 POSIX shell）
 - `resolve_shell()` — Shell 解析优先级：--no-shell > --shell > server.toml > defaults
 
-### `jumpserver_engine.rs`（`src/daemon/jumpserver_engine.rs`）
+### `jumpserver_engine/`（`src/daemon/jumpserver_engine/`）
 
-Jumpserver 专用 PTY 引擎 — 拥有 `PtyShell`、菜单导航、资产表解析、提示符检测、无 sentinel 流式输出。仅 `JumpserverGateway` 和 `JumpserverSession` 使用；其他后端不可见。
+Jumpserver 专用 PTY 引擎（`mod.rs`、`pty_shell.rs`、`menu.rs`、`sentinel.rs`）— 拥有 `PtyShell`、菜单导航、资产表解析、提示符检测、无 sentinel 流式输出。仅 `JumpserverGateway` 和 `JumpserverSession` 使用；其他后端不可见。
 
 ## 连接管理（`src/daemon/connection_manager.rs`）
 
@@ -422,11 +423,15 @@ user = "xho"
 host_key_path = "~/.xho/host_key"
 authorized_keys_path = "~/.xho/authorized_keys"
 
+[server.proxy]
+enable = true
+listen_addr = "127.0.0.1:2222"
+
 [ssh]
 server_config_path = "~/.xho/server.toml"
 fallback = ["local", "corp-jump"]
-pty = true
-connect_timeout = "30s"
+tty = false
+connect_timeout = "10s"
 max_idle_time = "10m"
 max_connections_per_ip = 10
 
@@ -446,12 +451,14 @@ user = "user@example.com"
 identity_file = "~/.ssh/id_rsa"
 
 [review]
-enable = true
 endpoint = "https://api.deepseek.com/v1/chat/completions"
 model = "deepseek-v4-flash"
+
+[review.exec]
+enable = true
 ```
 
-`AppConfig` 字段：`server`（`ServerConfig`）、`ssh`（`SshConfig`）、`copy`（`CopyConfig`）、`review`（`ReviewConfig`）、`gateways`（`Vec<GatewayConfig>`）。
+`AppConfig` 字段：`server`（`ServerConfig`）、`ssh`（`SshConfig`）、`copy`（`CopyConfig`）、`review`（`ReviewConfig`）、`audit`（`AuditConfig`）、`secret`（`SecretConfig`）、`reverse_proxy`（`ReverseProxyClientConfig`）、`gateways`（`Vec<GatewayConfig>`）。
 
 ### `~/.xho/server.toml` — 服务器清单（`src/config/inventory.rs`）
 
@@ -483,27 +490,45 @@ src/
 │   ├── xho.rs              # CLI 入口
 │   └── xhod.rs             # Daemon 入口
 ├── cli/                    # CLI 逻辑（参数解析、交互模式、raw mode、复制/执行）
-│   ├── mod.rs  args.rs  client.rs  copy.rs  daemon.rs
-│   ├── exec.rs  host.rs  output.rs  progress.rs  prompt.rs
+│   ├── mod.rs  args.rs  bootstrap.rs  client.rs  copy.rs  daemon.rs
+│   ├── exec.rs  host.rs  local_conn.rs  output.rs  progress.rs  prompt.rs
+│   ├── secret.rs  token.rs  tty.rs  tty_unix.rs  tty_windows.rs
 ├── config.rs               # AppConfig（通用库入口）
 ├── config/                 # 配置类型
 │   ├── audit.rs  client.rs  copy.rs  duration.rs  gateway.rs
 │   ├── inventory.rs  mfa.rs  path.rs  review.rs  reverse_proxy.rs
 │   ├── secret.rs  server.rs  ssh.rs
-├── oversight/              # 统一 oversight 层 (v0.5.5)
+├── oversight/              # 统一 oversight 层
 │   ├── mod.rs              # Oversight 门面，覆盖所有操作入口
 │   ├── audit.rs            # JSON-Lines 审计流水（每个操作的调用方身份 + 结果）
 │   └── review.rs           # LLM 命令/复制审查（按操作类型配置）
+├── secret/                 # 加密秘密保险库（XChaCha20-Poly1305 + HKDF）
+│   ├── mod.rs              # SecretResolver（vault:/env:/file:）
+│   └── vault.rs            # Vault 读写与 rekey
 ├── daemon/                 # daemon 业务逻辑
-│   ├── mod.rs              # 启动、监听、shutdown、DaemonState、XhoRpcService
+│   ├── mod.rs              # 启动、监听、SIGHUP 热重载、优雅关闭编排
+│   ├── state.rs            # DaemonState 与网关生命周期状态
+│   ├── lock.rs             # 跨平台互斥 InstanceLock 与锁元数据
+│   ├── supervisor.rs       # 后台任务托管与优雅排空
+│   ├── rpc_service.rs      # XhoRpcService gRPC 入口绑定
+│   ├── exec_handler.rs     # Execute 流式 RPC 处理器
+│   ├── copy_handler.rs     # Copy 流式 RPC 处理器
+│   ├── session_handler.rs  # OpenSession 多跳隧道 RPC 处理器
+│   ├── admin_handler.rs    # Status / ListServers / Shutdown / UpdateConfig / Token RPC
 │   ├── rpc.rs              # Gateway 分发、process_list_servers
+│   ├── rpc_auth.rs         # 按调用方身份限制控制面 RPC
+│   ├── config_store.rs     # 热重载配置持久化
 │   ├── resolver.rs         # target → Vec<Route>
 │   ├── ssh_server.rs       # RemoteSshServer（控制面）、IncomingConn
-│   ├── proxy_server.rs     # ProxySshServer（透明代理，端口 2222）
+│   ├── ssh_transport.rs    # CancellableStream、OS SO_KEEPALIVE、分阶段 SSH 握手超时
+│   ├── proxy_server.rs     # ProxySshServer（透明代理，默认 127.0.0.1:2222）
 │   ├── authorized_keys.rs  # authorized_keys 解析/匹配（两套存储共用）
+│   ├── host_key.rs         # 出站 known_hosts 校验与主机密钥探测
+│   ├── bootstrap.rs        # BootstrapAuthorize RPC 辅助
+│   ├── oversight_glue.rs   # daemon RPC 处理器与 Oversight 桥接
 │   ├── token_store.rs      # 内存态短期引导 token
-│   ├── reverse_client.rs   # 节点侧：经 xho-reverse 子系统外连 hub
-│   ├── reverse_proxy.rs    # hub 侧：ReverseProxyRegistry + ReverseProxyGateway
+│   ├── reverse_client.rs   # 节点侧：经 xho-reverse 子系统外连 hub（指数退避 + 抖动）
+│   ├── reverse_proxy.rs    # hub 侧：带代次的 ReverseProxyRegistry + ReverseProxyGateway
 │   ├── connection_manager.rs  # ManagedPool / ManagedSingleton
 │   ├── gateway/            # Gateway 抽象与实现
 │   │   ├── mod.rs          # Gateway trait、Capabilities、GatewayKind、Route、GatewayError、build_gateways
@@ -515,19 +540,23 @@ src/
 │   ├── session/            # TargetSession trait（每次操作的 SSH channel 契约）
 │   │   ├── mod.rs          # TargetSession trait、SessionEvent、drive_exec、drive_interactive、copy_via_session
 │   │   ├── direct.rs       # DirectSshSession（池化 byte-perfect SSH 桥接）
-│   │   ├── local.rs        # LocalSession（PTY + sftp-server for _self）
+│   │   ├── local/          # _self 本地会话（mod.rs、unix.rs openpty、windows.rs ConPTY + Job Object）
 │   │   ├── tunnel.rs       # TunneledSession（OpenSession RPC 多跳隧道）
 │   │   ├── jumpserver.rs   # JumpserverSession（导航后 PTY + raw/shell/sftp）
 │   │   ├── sftp_copy.rs    # SFTP copy 驱动（走 subsystem("sftp")）
 │   │   ├── shell_copy.rs   # jumpserver shell copy：base64 载荷、续传账本
 │   │   └── b64.rs          # shell copy 用的增量 base64 编解码器
-│   ├── shell.rs            # 纯 shell 引用/构建工具（所有后端复用）
-│   └── jumpserver_engine.rs # Jumpserver 专用 PtyShell、菜单导航、提示符检测
+│   ├── shell.rs            # 纯 shell 引用/构建工具（Posix / PowerShell / Cmd）
+│   └── jumpserver_engine/  # Jumpserver 专用 PtyShell、菜单导航、提示符检测
+│       ├── mod.rs  pty_shell.rs  menu.rs  sentinel.rs
 ├── copy_frames.rs          # 文件复制帧编解码（通用库）
+├── filepath.rs             # 跨平台远端/本地路径归一化（POSIX + Windows）
+├── fs_meta.rs              # 跨平台文件权限与 mtime 辅助
+├── secure_fs.rs            # 原子仅所有者文件操作（Unix 0600/0700、Windows SDDL ACL）
 ├── protocol.rs             # gRPC 类型 / 内部协议类型（通用库）
 ├── exit_codes.rs           # 退出码处理（通用库）
-├── output.rs               # 输出格式化（通用库）
-├── logging.rs              # 日志配置（通用库）
+├── output.rs               # 输出格式化 / NDJSON 辅助（通用库）
+├── logging.rs              # 日志配置与 SIGHUP 轮转（通用库）
 ├── types.rs                # 共享类型（通用库）
 └── lib.rs                  # 模块声明
 proto/

@@ -23,6 +23,7 @@
 | Host key | `~/.xho/host_key` | Server-side identity (auto-generated) |
 | Control-plane authorized keys | `~/.xho/authorized_keys` | Machine pubkeys for daemon↔daemon auth (port 12222) |
 | Proxy authorized keys | `~/.xho/proxy_authorized_keys` | Human pubkeys for the transparent SSH proxy (port 2222) |
+| Local control endpoint | `~/.xho/xhod.sock` (Unix) / `~/.xho/xhod.tcp` (Windows) | CLI ↔ daemon gRPC socket or authenticated loopback TCP lock file |
 
 ## Main Config
 
@@ -51,10 +52,11 @@ bootstrap_token = "vault:bootstrap_token"
 
 # Transparent SSH proxy: human-facing ssh/scp/sftp/rsync (v0.4.0). The SSH
 # username is the target node; auth via a separate proxy_authorized_keys so a
-# human key can't be reused for control-plane access. Enabled by default.
+# human key can't be reused for control-plane access. Enabled by default on
+# loopback ("127.0.0.1:2222"); set "0.0.0.0:2222" on remote jump hosts.
 [server.proxy]
 enable = true
-listen_addr = "0.0.0.0:2222"
+listen_addr = "127.0.0.1:2222"
 host_key_path = "~/.xho/host_key"
 authorized_keys_path = "~/.xho/proxy_authorized_keys"
 # sftp_server_path = "/usr/lib/openssh/sftp-server"  # auto-detected when unset
@@ -65,7 +67,7 @@ server_config_path = "~/.xho/server.toml"
 host_key_policy = "ask"        # "ask" | "accept-new" | "strict"
 known_hosts_path = "~/.xho/known_hosts"
 fallback = ["local", "prod-xhod"]
-tty = true
+tty = false
 stdin = false
 auto_tty_detect = true
 connect_timeout = "10s"
@@ -109,6 +111,13 @@ host = "10.0.1.20"
 user = "dba"
 password = "secret"
 shell = "zsh"
+
+# Windows OpenSSH target (also auto-detected from OpenSSH_for_Windows banner)
+[servers.win1]
+host = "10.0.1.30"
+user = "admin"
+os = "windows"        # "posix" | "windows" (inferred when shell is powershell/pwsh/cmd)
+shell = "powershell"  # "powershell" | "pwsh" | "cmd"
 ```
 
 Auth priority: `password > identity_file > defaults.identity_file`
@@ -144,7 +153,9 @@ It is deliberately separate from the control-plane `[server.remote]` (port
 ## File Copy
 
 `xho cp` follows scp semantics: directories need `-r`, and a directory
-destination places files inside it under their source name.
+destination places files inside it under their source name. Windows remote paths
+(`win1:C:\Users\me\file.txt`, `win1:C:/Users/me/`, and relative paths) are
+supported natively.
 
 | Flag | Short | Meaning |
 |------|-------|---------|
