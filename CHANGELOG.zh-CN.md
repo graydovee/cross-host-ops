@@ -7,7 +7,7 @@
      条目按发布版本分组（## v0.x.y 对应 git tag），已发布小节冻结；下一版未定稿时写入 ## v0.5.7。
      完整规则见 AGENTS.md 与 CHANGELOG.md 头部注释。 -->
 
-## latest
+## v0.5.12
 
 - 2026-12-22 [bug] 修复 `russh` 100% CPU 忙转、重复拉起多个 `cli_spawned` 守护进程、reverse proxy 每 10 秒重连风暴及 `/dev/ptmx` 句柄泄漏问题：升级 `russh 0.66` 并引入可取消握手、互斥实例/启动锁、结构化信号关闭与单 FD 本地 PTY 回收。
 - 2026-12-22 [feat] 补齐 Windows OpenSSH 目标与原生 Windows 宿主支持：支持 PowerShell/cmd 方言与自动识别、`user@host:C:\...` 及相对路径复制、ConPTY Job Object 进程树回收、Windows 无回显/VT 终端、带令牌鉴权的本地 TCP IPC 以及所有者 SDDL 权限保护。
