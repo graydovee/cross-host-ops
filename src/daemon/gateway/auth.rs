@@ -170,6 +170,12 @@ pub fn inspect_known_host(
     path: &Path,
 ) -> std::io::Result<KnownHostState> {
     let _guard = KNOWN_HOSTS_LOCK.lock();
+    if path.exists() && !path.is_file() {
+        return Err(std::io::Error::other(format!(
+            "known_hosts path is not a regular file: {}",
+            path.display()
+        )));
+    }
     let algorithm = public_key.algorithm().to_string();
     let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
     match known_hosts::check_known_hosts_path(host, port, public_key, path) {
@@ -789,7 +795,7 @@ mod tests {
     #[test]
     fn normalize_paths_defaults() {
         let (id_file, kh_path) = normalize_paths(None, None).unwrap();
-        assert!(id_file.contains(".ssh/id_ed25519"));
+        assert!(id_file.replace('\\', "/").contains(".ssh/id_ed25519"));
         assert!(!kh_path.is_empty());
     }
 

@@ -11,7 +11,9 @@
 //! socket owned by a newer daemon.
 
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -157,9 +159,11 @@ impl InstanceLock {
             started_at,
         };
 
-        write_lock_metadata(&mut file, &metadata).map_err(|source| InstanceLockError::Io {
-            lock_path: lock_path.to_path_buf(),
-            source,
+        write_lock_metadata(lock_path, &mut file, &metadata).map_err(|source| {
+            InstanceLockError::Io {
+                lock_path: lock_path.to_path_buf(),
+                source,
+            }
         })?;
 
         Ok(Self {
@@ -326,6 +330,8 @@ impl InstanceLock {
         #[cfg(unix)]
         self.cleanup_unix_socket();
         self.cleanup_tcp_marker();
+        let meta_path = lock_metadata_path(&self.lock_path);
+        let _ = fs::remove_file(meta_path);
     }
 }
 
@@ -335,20 +341,50 @@ impl Drop for InstanceLock {
     }
 }
 
-/// Best-effort read of the [`LockMetadata`] stored in an existing lock file.
+/// Companion metadata path for an instance lock file (`xhod.lock.meta`).
+///
+/// Storing metadata in a sibling file allows other processes to read the active
+/// holder PID on Windows, where `LockFileEx` imposes mandatory read locks on
+/// `xhod.lock` itself.
+pub fn lock_metadata_path(lock_path: &Path) -> PathBuf {
+    let mut name = lock_path.as_os_str().to_os_string();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+/// Best-effort read of the [`LockMetadata`] stored for an existing lock file.
 pub fn read_lock_metadata(lock_path: &Path) -> Option<LockMetadata> {
+    let meta_path = lock_metadata_path(lock_path);
+    if let Ok(raw) = fs::read_to_string(&meta_path)
+        && let Ok(meta) = serde_json::from_str(&raw)
+    {
+        return Some(meta);
+    }
     let raw = fs::read_to_string(lock_path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn write_lock_metadata(file: &mut File, metadata: &LockMetadata) -> io::Result<()> {
+fn write_lock_metadata(
+    lock_path: &Path,
+    file: &mut File,
+    metadata: &LockMetadata,
+) -> io::Result<()> {
     let mut json = serde_json::to_string_pretty(metadata)
         .map_err(|err| io::Error::other(format!("failed to serialize lock metadata: {err}")))?;
     json.push('\n');
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(json.as_bytes())?;
-    file.flush()?;
+    let meta_path = lock_metadata_path(lock_path);
+    secure_fs::atomic_write_secure(&meta_path, json.as_bytes())?;
+    // Also mirror metadata into the lock file itself on Unix for backwards
+    // compatibility with tooling inspecting `xhod.lock` directly.
+    #[cfg(unix)]
+    {
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
 }
 

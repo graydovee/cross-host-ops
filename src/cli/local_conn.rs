@@ -601,10 +601,13 @@ pub(crate) fn read_known_daemon_pid(endpoint: &LocalEndpoint) -> Option<u32> {
     read_pid_from_instance_lock(&endpoint.daemon_lock_path())
 }
 
-/// Parse a PID from `xhod.lock` (supports JSON `{"pid": N}`, TOML `pid = N`,
-/// or a bare numeric line).
+/// Parse a PID from `xhod.lock.meta` (or legacy `xhod.lock`), supporting JSON
+/// `{"pid": N}`, TOML `pid = N`, or a bare numeric line.
 pub(crate) fn read_pid_from_instance_lock(lock_path: &Path) -> Option<u32> {
-    let content = std::fs::read_to_string(lock_path).ok()?;
+    let meta_path = crate::daemon::lock::lock_metadata_path(lock_path);
+    let content = std::fs::read_to_string(&meta_path)
+        .or_else(|_| std::fs::read_to_string(lock_path))
+        .ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
@@ -796,7 +799,7 @@ mod tests {
         std::fs::write(
             &daemon_path,
             format!(
-                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = \"{}\"\n",
+                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = '{}'\n",
                 custom_tcp.display()
             ),
         )
@@ -822,7 +825,7 @@ mod tests {
         std::fs::write(
             &daemon_path,
             format!(
-                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = \"{}\"\n",
+                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = '{}'\n",
                 custom_tcp.display()
             ),
         )
@@ -845,7 +848,7 @@ mod tests {
         std::fs::write(
             &client_path,
             format!(
-                "[local]\ntransport = \"tcp\"\ntcp_lock_file = \"{}\"\n",
+                "[local]\ntransport = \"tcp\"\ntcp_lock_file = '{}'\n",
                 client_tcp.display()
             ),
         )
@@ -853,7 +856,7 @@ mod tests {
         std::fs::write(
             &daemon_path,
             format!(
-                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = \"{}\"\n",
+                "[server.local]\ntransport = \"tcp\"\ntcp_lock_file = '{}'\n",
                 daemon_tcp.display()
             ),
         )

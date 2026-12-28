@@ -266,8 +266,81 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Resolve the current process user's Windows SID string (e.g. `S-1-5-21-...`)
+/// so protected DACLs grant Full Access to the actual user account rather than
+/// `OW` (`CREATOR OWNER`, `S-1-3-0`), which is only an inheritable template on
+/// directories and does not grant file access to a non-elevated owner.
+#[cfg(windows)]
+fn current_windows_user_sid() -> io::Result<String> {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token: HANDLE = ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_ptr: *mut u16 = ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) };
+    if ok == 0 || sid_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    let sid = unsafe {
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_ptr, len);
+        let s = String::from_utf16_lossy(slice);
+        LocalFree(sid_ptr as HLOCAL);
+        s
+    };
+    Ok(sid)
+}
+
 /// Apply a protected owner-only DACL on Windows granting Full Access only to
-/// the object owner (`OW`), Local System (`SY`), and Administrators (`BA`).
+/// the current user SID, Local System (`SY`), and Administrators (`BA`).
 #[cfg(windows)]
 fn apply_windows_owner_only_dacl(path: &Path) -> io::Result<()> {
     use std::ffi::OsStr;
@@ -284,7 +357,13 @@ fn apply_windows_owner_only_dacl(path: &Path) -> io::Result<()> {
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
 
-    const OWNER_ONLY_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+    let user_sid = current_windows_user_sid()?;
+    let is_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    } else {
+        format!("D:P(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;FA;;;BA)")
+    };
 
     struct LocalFreeGuard(PSECURITY_DESCRIPTOR);
     impl Drop for LocalFreeGuard {
@@ -297,7 +376,7 @@ fn apply_windows_owner_only_dacl(path: &Path) -> io::Result<()> {
         }
     }
 
-    let sddl_wide: Vec<u16> = OsStr::new(OWNER_ONLY_SDDL)
+    let sddl_wide: Vec<u16> = OsStr::new(&sddl)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
