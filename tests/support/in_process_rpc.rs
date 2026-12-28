@@ -423,7 +423,9 @@ fn build_server_toml(servers: &[ServerEntry]) -> String {
         toml.push_str(&format!("user = \"{}\"\n", entry.user));
         match &entry.auth {
             DirectAuth::Key { identity_file } => {
-                toml.push_str(&format!("identity_file = \"{}\"\n", identity_file));
+                // Use TOML literal string so Windows backslashes are not parsed
+                // as escape sequences (e.g. `\U` in `C:\Users\...`).
+                toml.push_str(&format!("identity_file = '{identity_file}'\n"));
             }
             DirectAuth::Password { .. } => {
                 toml.push_str("auth = \"password\"\n");

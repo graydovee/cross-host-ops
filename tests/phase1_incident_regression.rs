@@ -153,11 +153,26 @@ fn instance_lock_rejects_second_daemon_and_preserves_replaced_unix_socket() {
     #[cfg(not(unix))]
     drop(first);
 
-    // Once released, a fresh InstanceLock succeeds immediately.
-    let reacquired = InstanceLock::acquire(&lock_path, &config_path, "unix:///tmp/test.sock");
+    // Once released, a fresh InstanceLock succeeds. Retry briefly in case a
+    // sibling test's concurrent `fork()` briefly inherits the FD before
+    // `O_CLOEXEC` closes it on `execve()`.
+    let mut last_err = None;
+    let mut reacquired = None;
+    for _ in 0..20 {
+        match InstanceLock::acquire(&lock_path, &config_path, "unix:///tmp/test.sock") {
+            Ok(lock) => {
+                reacquired = Some(lock);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
     assert!(
-        reacquired.is_ok(),
-        "lock should be acquirable after first holder drops"
+        reacquired.is_some(),
+        "lock should be acquirable after first holder drops: {last_err:?}"
     );
 }
 
